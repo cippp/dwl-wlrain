@@ -84,6 +84,17 @@ jobs:
       - name: Test assets
         run: tools/test-harness gen-assets
 
+      # `set_wallpaper` spawns `wbg` as the layer-shell wallpaper client, and
+      # Ubuntu 24.04 does not package it; build it from source.
+      - name: Build wbg
+        run: |
+          sudo apt-get install -y --no-install-recommends libpng-dev libjpeg-dev
+          git clone --depth 1 https://codeberg.org/dnkl/wbg /tmp/wbg
+          meson setup /tmp/wbg/build /tmp/wbg
+          ninja -C /tmp/wbg/build
+          sudo ninja -C /tmp/wbg/build install
+          wbg --help >/dev/null 2>&1 || true
+
       # GLES2 with WLR_RENDERER_FORCE_SOFTWARE keeps drm_fd at -1, and the only
       # allocator that can then feed a GL renderer is udmabuf: wlroots turns
       # memfds into dmabufs through /dev/udmabuf. The hosted images already
