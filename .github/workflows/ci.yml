@@ -12,30 +12,15 @@ jobs:
       - uses: actions/checkout@v4
 
       # subprojects/wlroots is a symlink to the sibling checkout, which is what
-      # the local build uses; on a runner the fork comes from its own repository.
-      # The default GITHUB_TOKEN is scoped to this repository, so it cannot read
-      # the private wlroots fork: this job uses a deploy key, read-only on that
-      # repository and with no expiry to rotate, and says so when it is missing
-      # instead of failing later at the checkout with "Repository not found".
-      - name: Check for the key that can read the wlroots fork
-        env:
-          KEY: ${{ secrets.WLROOTS_DEPLOY_KEY }}
-        run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
-              "private and the default GITHUB_TOKEN only reads this repository." \
-              "Add a read-only deploy key of wlrain as a repository" \
-              "secret, or make the fork public."
-            exit 1
-          fi
-
+      # the local build uses; on a runner the fork comes from its own public
+      # repository, so the default token of actions/checkout reads it without a
+      # key.
       - name: Check out the wlroots fork
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/wlrain
           ref: cippp
           path: .wlroots-fork
-          ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
 
       - name: Install dependencies
         run: |
