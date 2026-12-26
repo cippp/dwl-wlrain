@@ -261,7 +261,7 @@ class Compositor:
         """
         try:
             reply = self.control.cmd("renderer")
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ScenarioError):
             return "unknown"
         return parse_renderer_reply(reply) or "unknown"
 
