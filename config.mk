@@ -1,4 +1,4 @@
-_VERSION = 0.10-dev
+_VERSION = 0.9-dev
 VERSION  = `git describe --tags --dirty 2>/dev/null || echo $(_VERSION)`
 
 PKG_CONFIG = pkg-config
@@ -8,8 +8,17 @@ PREFIX = /usr/local
 MANDIR = $(PREFIX)/share/man
 DATADIR = $(PREFIX)/share
 
-WLR_INCS = `$(PKG_CONFIG) --cflags wlroots-0.20`
-WLR_LIBS = `$(PKG_CONFIG) --libs wlroots-0.20`
+# wlroots is taken from the fork in subprojects/wlroots, which is a symlink to
+# the ../wlroots checkout. It is built from source (see the Makefile), so use
+# the uninstalled pkg-config file meson generates in its build directory.
+WLR_SUBPROJECT = subprojects/wlroots
+WLR_BUILD      = $(WLR_SUBPROJECT)/build
+
+export PKG_CONFIG_PATH := $(abspath $(WLR_BUILD)/meson-uninstalled):$(PKG_CONFIG_PATH)
+
+WLR_INCS = `$(PKG_CONFIG) --cflags wlrain-0.21`
+# The library is never installed: rpath so the loader finds it in the build dir.
+WLR_LIBS = `$(PKG_CONFIG) --libs wlrain-0.21` -Wl,-rpath,$(abspath $(WLR_BUILD))
 
 # Allow using an alternative wlroots installation
 # This has to have all the includes required by wlroots, e.g:
@@ -24,8 +33,8 @@ WLR_LIBS = `$(PKG_CONFIG) --libs wlroots-0.20`
 #	-I$(PWD)/wlroots/0.20/include/wlroots-0.20
 #WLR_LIBS = -Wl,-rpath,$(PWD)/wlroots/0.20/lib64 -L$(PWD)/wlroots/0.20/lib64 -lwlroots-0.20
 
-XWAYLAND =
-XLIBS =
+XWAYLAND = -DXWAYLAND
+XLIBS = xcb xcb-icccm
 # Uncomment to build XWayland support
 #XWAYLAND = -DXWAYLAND
 #XLIBS = xcb xcb-icccm

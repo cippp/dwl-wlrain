@@ -1,6 +1,18 @@
+
+# test-harness
+/tests/assets/
+/tests/failures/
+/tests/perf/history/
+__pycache__/
 dwl
 *.o
 *-protocol.c
 *-protocol.h
 .ccls-cache
-config.h
+/compile_commands.json
+/config.h
+.config-stamp
+xdg-shell-client-protocol.h
+xdg-shell-protocol.c
+tools/test_window
+/tools/firefox-profile/*lock*
