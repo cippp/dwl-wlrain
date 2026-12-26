@@ -302,9 +302,24 @@ client_send_close(Client *c)
 static inline void
 client_set_border_color(Client *c, const float color[static 4])
 {
+	static const enum wlr_edges edges[] = {
+		WLR_EDGE_TOP, WLR_EDGE_BOTTOM, WLR_EDGE_LEFT, WLR_EDGE_RIGHT,
+	};
 	int i;
-	for (i = 0; i < 4; i++)
-		wlr_scene_rect_set_color(c->border[i], color);
+
+	/* The four plain strips and the rounded ring are the client's decoration
+	 * (see update_client_decorations). A client can be here before mapnotify()
+	 * created it — applyrules() runs on the first commit — so the check is on
+	 * the decoration, not on the corner radius: with a radius of 0 (a
+	 * supported configuration) the four strips are what draws the border, and
+	 * writing into them before they exist crashed on the first client. */
+	if (c->decor == NULL)
+		return;
+
+	for (i = 0; i < 4; i++) {
+		wlr_scene_rect_set_color(
+			wlr_scene_decoration_border_edge(c->decor, edges[i]), color);
+	}
 }
 
 static inline void

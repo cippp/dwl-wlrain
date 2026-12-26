@@ -12,7 +12,51 @@ static const float rootcolor[]             = COLOR(0x222222ff);
 static const float bordercolor[]           = COLOR(0x444444ff);
 static const float focuscolor[]            = COLOR(0x005577ff);
 static const float urgentcolor[]           = COLOR(0xff0000ff);
-static const float fullscreen_bg[]         = {0.0f, 0.0f, 0.0f, 1.0f}; /* You can also use glsl colors */
+/* This conforms to the xdg-protocol. Set the alpha to zero to restore the old behavior */
+static const float fullscreen_bg[]         = {0.1f, 0.1f, 0.1f, 0.0f}; /* You can also use glsl colors */
+static const char *cursor_theme            = NULL; /* NULL = the default xcursor theme */
+static const char cursor_size[]            = "24"; /* Make sure it's a valid integer, otherwise things will break */
+
+static const int gaps = 5; /* gaps between windows */
+static const float maxfloat = 0.8f; /* floating windows are capped to this fraction of the workarea on map */
+static const int floatstep = 30; /* px each new floating window is offset down-right when several are open */
+
+static const int opacity = 0; /* flag to enable opacity */
+static const float opacity_inactive = 0.5;
+static const float opacity_active = 1.0;
+
+static const int shadow = 1; /* flag to enable shadow */
+static const int shadow_only_floating = 0; /* only apply shadow to floating windows */
+static const int shadow_layers = 1; /* shadow around layer surfaces (fuzzel, notifications, bars); 0 disables */
+static const float shadow_color[4] = COLOR(0x0000FFff);
+static const float shadow_layers_color[4] = COLOR(0x0000FFff); /* shadow color for layer surfaces */
+static const float shadow_color_focus[4] = COLOR(0xFF0000ff);
+static const int shadow_blur_sigma = 20;
+static const int shadow_blur_sigma_focus = 40;
+static const char *const shadow_ignore_list[] = { NULL }; /* list of app-id to ignore */
+
+static const int corner_radius = 12; /* 0 disables corner_radius */
+static const int corner_radius_only_floating = 0; /* only apply corner_radius to floating windows */
+static const int smart_border = 1; /* no rounded corners and no shadow for a lone tiled client */
+
+/* outer gaps between the windows and the edge of the screen: top, right, bottom, left */
+static const int out_gaps[4] = {0, 0, 0, 0};
+
+/* how long the open animation takes, in milliseconds; 0 disables it (the
+ * window appears at once, as without the effects) */
+static const int open_animation = 0;
+
+static const int blur = 1; /* flag to enable blur */
+static const int blur_xray = 0; /* flag to make transparent fs and floating windows display your background */
+static const int blur_ignore_transparent = 1;
+static const struct blur_data blur_data = {
+	.radius = 5,
+	.num_passes = 3,
+	.noise = (float)0.02,
+	.brightness = (float)0.9,
+	.contrast = (float)0.9,
+	.saturation = (float)1.1,
+};
 
 /* tagging - TAGCOUNT must be no greater than 31 */
 #define TAGCOUNT (9)
@@ -21,10 +65,15 @@ static const float fullscreen_bg[]         = {0.0f, 0.0f, 0.0f, 1.0f}; /* You ca
 static int log_level = WLR_ERROR;
 
 static const Rule rules[] = {
-	/* app_id             title       tags mask     isfloating   monitor */
-	{ "Gimp_EXAMPLE",     NULL,       0,            1,           -1 }, /* Start on currently visible tags floating, not tiled */
-	{ "firefox_EXAMPLE",  NULL,       1 << 8,       0,           -1 }, /* Start on ONLY tag "9" */
-    /* default/example rule: can be changed but cannot be eliminated; at least one rule must exist */
+	/* app_id             title                 tags mask     isfloating   monitor   instance */
+	{ "Gimp_EXAMPLE",     NULL,                 0,            1,           -1,       -1 }, /* Start on currently visible tags floating, not tiled */
+	{ "firefox_EXAMPLE",  NULL,                 1 << 8,       1,           -1,       -1 }, /* All instances floating on tag "9" */
+	{ "firefox_EXAMPLE",  NULL,                 1 << 8,       0,           -1,        0 }, /* ...except the first one, tiled (overrides the line above) */
+	{ "firefox_EXAMPLE",  "Private Browsing",   1 << 7,       0,           -1,       -1 }, /* Private windows on tag "8", tiled (tags OR-combine with the lines above) */
+    /* instance: -1 = any instance, otherwise 0-based occurrence among live clients.
+     * Rules apply in order, last match wins for isfloating; tags are OR-combined,
+     * so put generic rules first and specific ones after.
+     * default/example rule: can be changed but cannot be eliminated; at least one rule must exist */
 };
 
 /* layout(s) */
@@ -109,7 +158,8 @@ static const enum libinput_config_tap_button_map button_map = LIBINPUT_CONFIG_TA
 	{ MODKEY,                    KEY,            view,            {.ui = 1 << TAG} }, \
 	{ MODKEY|WLR_MODIFIER_CTRL,  KEY,            toggleview,      {.ui = 1 << TAG} }, \
 	{ MODKEY|WLR_MODIFIER_SHIFT, KEY,            tag,             {.ui = 1 << TAG} }, \
-	{ MODKEY|WLR_MODIFIER_CTRL|WLR_MODIFIER_SHIFT,KEY,toggletag,  {.ui = 1 << TAG} }
+	{ MODKEY|WLR_MODIFIER_CTRL|WLR_MODIFIER_SHIFT,KEY,toggletag,  {.ui = 1 << TAG} }, \
+	{ MODKEY|WLR_MODIFIER_LOGO,  KEY,            tagfollow,       {.ui = 1 << TAG} }
 
 /* helper for spawning shell commands in the pre dwm-5.0 fashion */
 #define SHCMD(cmd) { .v = (const char*[]){ "/bin/sh", "-c", cmd, NULL } }
@@ -117,6 +167,14 @@ static const enum libinput_config_tap_button_map button_map = LIBINPUT_CONFIG_TA
 /* commands */
 static const char *termcmd[] = { "foot", NULL };
 static const char *menucmd[] = { "wmenu-run", NULL };
+
+/* autostart commands, run at startup (before the event loop); each is
+ * forked individually, so no "&" is needed and they are killed on exit */
+static const char *const autostart[] = {
+	/* "swaybg -i /path/to/wallpaper", */
+	/* "waybar", */
+	NULL,
+};
 
 static const Key keys[] = {
 	/* modifier                  key                  function          argument */
@@ -130,6 +188,8 @@ static const Key keys[] = {
 	{ MODKEY,                    XKB_KEY_l,           setmfact,         {.f = +0.05f} },
 	{ MODKEY,                    XKB_KEY_Return,      zoom,             {0} },
 	{ MODKEY,                    XKB_KEY_Tab,         view,             {0} },
+	{ MODKEY,                    XKB_KEY_a,           shiftview,        {.i = -1} },
+	{ MODKEY,                    XKB_KEY_semicolon,   shiftview,        {.i = 1} },
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_c,           killclient,       {0} },
 	{ MODKEY,                    XKB_KEY_t,           setlayout,        {.v = &layouts[0]} },
 	{ MODKEY,                    XKB_KEY_f,           setlayout,        {.v = &layouts[1]} },

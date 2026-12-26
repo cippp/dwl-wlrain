@@ -16,6 +16,7 @@
 #include <wlr/backend.h>
 #include <wlr/backend/libinput.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_compositor.h>
@@ -51,6 +52,8 @@
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/fx/blur_data.h>
+#include <wlr/types/fx/clipped_region.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_server_decoration.h>
@@ -86,7 +89,7 @@
 /* enums */
 enum { CurNormal, CurPressed, CurMove, CurResize }; /* cursor */
 enum { XDGShell, LayerShell, X11 }; /* client types */
-enum { LyrBg, LyrBottom, LyrTile, LyrFloat, LyrTop, LyrFS, LyrUnmanaged, LyrOverlay,
+enum { LyrBg, LyrBlur, LyrBottom, LyrTile, LyrFloat, LyrTop, LyrFS, LyrUnmanaged, LyrOverlay,
 	LyrIMPopup, LyrBlock, NUM_LAYERS }; /* scene layers */
 enum { AxisUp, AxisRight, AxisDown, AxisLeft };
 
@@ -111,6 +114,7 @@ typedef struct {
 	const Arg arg;
 } Button;
 
+typedef struct Pertag Pertag;
 typedef struct Monitor Monitor;
 typedef struct {
 	/* Must keep this field first */
@@ -118,7 +122,12 @@ typedef struct {
 
 	Monitor *mon;
 	struct wlr_scene_tree *scene;
-	struct wlr_scene_rect *border[4]; /* top, bottom, left, right */
+	/* Border, shadow and blur as one object: wlr_scene_decoration_create()
+	 * built the tree that `scene` points at, and update_client_decorations()
+	 * is the only thing that tells it where the window is. NULL for an
+	 * unmanaged client, which is drawn without any of it. (Not `decoration`:
+	 * that one is the client's xdg decoration object.) */
+	struct wlr_scene_decoration *decor;
 	struct wlr_scene_tree *scene_surface;
 	struct wl_list link;
 	struct wl_list flink;
@@ -159,6 +168,19 @@ typedef struct {
 	unsigned int bw;
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen;
+	int rules_pending; /* 1 = title-based rules may still arrive, see applyrules() */
+	int id; /* unique identifier, for the test-harness (0 = unassigned) */
+	pid_t pid; /* the client's pid, for the test-harness (0 = unknown) */
+
+	float opacity;
+	int corner_radius;
+	int radius; /* inner corner radius of the buffers, see update_client_decorations() */
+
+	/* The open animation: a fade from black while `animation_ms` is not 0, the
+	 * length it was started with, and the clock time it started at. The slot
+	 * sits on `scene`, so the window and its decoration fade as one. */
+	int animation_ms;
+	int64_t animation_start;
 } Client;
 
 typedef struct {
@@ -189,6 +211,8 @@ typedef struct {
 	struct wlr_scene_tree *scene;
 	struct wlr_scene_tree *popups;
 	struct wlr_scene_layer_surface_v1 *scene_layer;
+	struct wlr_scene_blur *blur;
+	struct wlr_scene_shadow *shadow;
 	struct wl_list link;
 	int mapped;
 	struct wlr_layer_surface_v1 *layer_surface;
@@ -202,6 +226,17 @@ typedef struct {
 	const char *symbol;
 	void (*arrange)(Monitor *);
 } Layout;
+
+/* A frame's render timer can only be read once the GPU has finished that frame,
+ * and a slow GPU is more than one frame behind: with one timer the next frame
+ * finished it before anything was read and the sample was lost. Hence a ring -
+ * each measured frame gets its own timer and the reading is taken when the slot
+ * comes round again (test-control.c fills it in). */
+#define PERF_TIMERS 4
+struct perf_timer {
+	struct wlr_scene_timer timer;
+	bool measuring;
+};
 
 struct Monitor {
 	struct wl_list link;
@@ -218,6 +253,7 @@ struct Monitor {
 	struct wlr_box w; /* window area, layout-relative */
 	struct wl_list layers[4]; /* LayerSurface.link */
 	const Layout *lt[2];
+	Pertag *pertag;
 	unsigned int seltags;
 	unsigned int sellt;
 	uint32_t tagset[2];
@@ -226,6 +262,13 @@ struct Monitor {
 	int nmaster;
 	char ltsymbol[16];
 	int asleep;
+	struct wlr_scene_optimized_blur *blur_layer;
+	/* the number of rendered frames (for the test-harness) */
+	unsigned long frame_count;
+	/* the frames still in flight while a perf workload runs, one timer each
+	 * (for the test-harness) */
+	struct perf_timer perf_timers[PERF_TIMERS];
+	int perf_next;
 };
 
 typedef struct {
@@ -244,16 +287,12 @@ typedef struct {
 } PointerConstraint;
 
 typedef struct {
-	struct wl_listener commit;
-	struct wl_listener destroy;
-} Popup;
-
-typedef struct {
 	const char *id;
 	const char *title;
 	uint32_t tags;
 	int isfloating;
 	int monitor;
+	int instance; /* -1 = any instance, otherwise 0-based occurrence */
 } Rule;
 
 typedef struct {
@@ -269,6 +308,7 @@ typedef struct {
 static void applybounds(Client *c, struct wlr_box *bbox);
 static void applygeom(Client *c);
 static void applyrules(Client *c);
+static void applysizehints(Client *c, struct wlr_box *box);
 static void arrange(Monitor *m);
 static void arrangelayer(Monitor *m, struct wl_list *list,
 		struct wlr_box *usable_area, int exclusive);
@@ -310,7 +350,6 @@ static void destroylock(SessionLock *lock, int unlocked);
 static void destroylocksurface(struct wl_listener *listener, void *data);
 static void destroynotify(struct wl_listener *listener, void *data);
 static void destroypointerconstraint(struct wl_listener *listener, void *data);
-static void destroypopup(struct wl_listener *listener, void *data);
 static void destroysessionlock(struct wl_listener *listener, void *data);
 static void destroykeyboardgroup(struct wl_listener *listener, void *data);
 static Monitor *dirtomon(enum wlr_direction dir);
@@ -355,6 +394,7 @@ static void requestmonstate(struct wl_listener *listener, void *data);
 static void requestmove(struct wl_listener *listener, void *data);
 static void resize(Client *c, struct wlr_box geo, int interact);
 static void run(char *startup_cmd);
+static void run_autostart(const char *cmd);
 static void setcursor(struct wl_listener *listener, void *data);
 static void setcursorshape(struct wl_listener *listener, void *data);
 static void setfloating(Client *c, int floating);
@@ -366,11 +406,14 @@ static void setmonoff(struct wlr_output *wlr_output, int off);
 static void setpsel(struct wl_listener *listener, void *data);
 static void setsel(struct wl_listener *listener, void *data);
 static void setup(void);
-static struct wlr_scene_node *snapshot(struct wlr_scene_node *node,
-		struct wlr_scene_tree *parent, void *data);
 static void spawn(const Arg *arg);
+static void zoom(const Arg *arg);
+static void shiftview(const Arg *arg);
 static void startdrag(struct wl_listener *listener, void *data);
 static void tag(const Arg *arg);
+static void tagfollow(const Arg *arg);
+static void togglefullscreen(const Arg *arg);
+static void focusmon(const Arg *arg);
 static void tagmon(const Arg *arg);
 static void tile(Monitor *m);
 static void togglefloating(const Arg *arg);
@@ -395,12 +438,39 @@ static Monitor *xytomon(double x, double y);
 static void xytonode(double x, double y, struct wlr_surface **psurface,
 		Client **pc, LayerSurface **pl, double *nx, double *ny);
 static void zoom(const Arg *arg);
+static void output_configure_scene(struct wlr_scene_node *node, double scale);
+static int in_shadow_ignore_list(const char *str);
+static int client_decorated(Client *c);
+// static int any_out_gaps(void);
+static void update_client_decorations(Client *c);
+static int64_t animation_now(void);
+static void open_animation_start(Client *c);
+static void open_animation_stop(Client *c);
+static int animation_update(void);
+static struct fx_corner_radii layer_corner_radii(const struct wlr_box *box,
+	const struct wlr_box *output_box);
 
 /* variables */
 static pid_t child_pid = -1;
 static int locked;
 static Client *focused_client;
 static struct wl_display *dpy;
+/* blur_xray from config.h, but mutable: the decorations and the layer
+ * arrangement re-apply it on every update, so a switch for the session (the
+ * test channel's set_blur_xray) would be undone on the next update if they read
+ * the constant. Set up in setup(). */
+static int blur_xray_enabled;
+/* open_animation from config.h, but mutable: the test channel sets it per
+ * scenario, and a scenario that compares a window with and without one needs
+ * both in the same run. 0 (the default) means no animation at all. */
+static int open_animation_ms;
+/* The clock the animations read, and whether the test channel has pinned it: a
+ * pinned clock is what makes "half way through" a frame a scenario can capture
+ * instead of however long the last command took. */
+static bool animation_clock_pinned;
+static int64_t animation_clock_ms;
+/* How many windows are animating right now, for the frame stats */
+static int animations_running;
 static struct wl_event_loop *event_loop;
 static struct wlr_backend *backend;
 static struct wlr_scene *scene;
@@ -446,6 +516,9 @@ static KeyboardGroup *kb_group;
 static unsigned int cursor_mode;
 static Client *grabc;
 static int grabcx, grabcy; /* client-relative */
+static int grab_left, grab_top; /* which edges are grabbed (mouse resize) */
+static int grab_x0, grab_y0; /* grab point */
+static struct wlr_box grab_geom; /* geometry at grab time */
 
 static struct wlr_output_layout *output_layout;
 static struct wlr_box sgeom;
@@ -461,6 +534,17 @@ static struct wl_event_source *transaction_timer;
 static int transaction_waiting;
 static struct wl_array ghosts; /* struct wlr_scene_node *, unmapped clients */
 static struct wl_array offmons; /* char *, names of outputs turned off by clients */
+
+static void test_control_init(struct wl_display *dpy);
+/* tells the control channel that a new client appeared (see spawn_client) */
+static void test_client_created(Client *c);
+static void test_layer_created(struct wlr_surface *surface);
+/* move/resize from the control channel are ACKed only after applygeom() */
+static void test_geom_applied(Client *c);
+static void test_geom_aborted(Client *c);
+
+/* counter for the client identifiers (test-harness) */
+static int test_client_id_counter;
 
 /* global event handlers */
 static struct wl_listener backend_destroy = {.notify = destroybackend};
@@ -513,10 +597,22 @@ static struct wlr_xwayland *xwayland;
 /* configuration, allows nested code to access above variables */
 #include "config.h"
 
+/* pids of the autostart processes, killed when dwl exits */
+static pid_t autostart_pids[LENGTH(autostart)];
+static int autostart_pid_count = 0;
+
 /* attempt to encapsulate suck into one file */
 #include "client.h"
 
 #include "ime.h"
+
+struct Pertag {
+	unsigned int curtag, prevtag; /* current and previous tag */
+	int nmasters[TAGCOUNT + 1]; /* number of windows in master area */
+	float mfacts[TAGCOUNT + 1]; /* mfacts per tag */
+	unsigned int sellts[TAGCOUNT + 1]; /* selected layouts */
+	const Layout *ltidxs[TAGCOUNT + 1][2]; /* matrix of tags and layouts indexes  */
+};
 
 /* function implementations */
 void
@@ -569,20 +665,43 @@ applygeom(Client *c)
 		wlr_scene_node_set_enabled(&c->scene_surface->node, 1);
 	}
 
-	/* Update scene-graph, including borders */
-	wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
+	/* Update scene-graph, including borders. The border, the shadow and the
+	 * blur are the client's decoration, which places its own tree from the
+	 * window's box (update_client_decorations below); an unmanaged client has
+	 * no decoration and is placed here. */
+	if (c->decor == NULL)
+		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
 	wlr_scene_node_set_position(&c->scene_surface->node, c->bw, c->bw);
-	wlr_scene_rect_set_size(c->border[0], c->geom.width, c->bw);
-	wlr_scene_rect_set_size(c->border[1], c->geom.width, c->bw);
-	wlr_scene_rect_set_size(c->border[2], c->bw, c->geom.height - 2 * c->bw);
-	wlr_scene_rect_set_size(c->border[3], c->bw, c->geom.height - 2 * c->bw);
-	wlr_scene_node_set_position(&c->border[1]->node, 0, c->geom.height - c->bw);
-	wlr_scene_node_set_position(&c->border[2]->node, 0, c->bw);
-	wlr_scene_node_set_position(&c->border[3]->node, c->geom.width - c->bw, c->bw);
 
 	client_get_clip(c, &clip);
 	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
 	wlr_scene_subsurface_tree_set_clip(&c->image_capture_tree->node, &clip);
+
+	/* Rounded border, shadow, inner radius and blur follow the geometry: the
+	 * transaction applies them together with the buffer that matches it */
+	update_client_decorations(c);
+
+	/* Popups (menus, tooltips) have their geometry computed only
+	 * once, on their first commit: `commitpopup` calls unconstrain relative to
+	 * the window's position at that time. When the window moves afterwards —
+	 * `move`, a rearrangement, another monitor — the popup keeps its relative
+	 * position and can go off-screen, because nobody recomputes it.
+	 * It is recomputed here, with exactly the box from commitpopup; a submenu has
+	 * its own rules, but the same box (coordinates are converted internally
+	 * relative to the root surface). */
+	if (c->surface.xdg) {
+		struct wlr_box box = c->mon->w;
+		struct wlr_xdg_popup *popup;
+
+		box.x -= c->geom.x - c->surface.xdg->geometry.x;
+		box.y -= c->geom.y - c->surface.xdg->geometry.y;
+		wl_list_for_each(popup, &c->surface.xdg->popups, link)
+			wlr_xdg_popup_unconstrain_from_box(popup, &box);
+	}
+
+	/* A `move`/`resize` from the control channel waits for exactly this moment
+	 * (the geometry is in the scene), not just the configure sent by resize(). */
+	test_geom_applied(c);
 }
 
 void
@@ -591,9 +710,14 @@ applyrules(Client *c)
 	/* rule matching */
 	const char *appid, *title;
 	uint32_t newtags = 0;
-	int i;
+	int i, n;
 	const Rule *r;
-	Monitor *mon = selmon, *m;
+	Client *cc;
+	/* Keep the current monitor when the rules are re-applied after a late
+	 * title: only a rule naming a monitor should move the client, otherwise
+	 * it would jump to whichever monitor is focused. On a fresh client
+	 * c->mon is NULL, so the original selmon behavior is preserved. */
+	Monitor *mon = c->mon ? c->mon : selmon, *m;
 
 	appid = client_get_appid(c);
 	title = client_get_title(c);
@@ -601,11 +725,26 @@ applyrules(Client *c)
 	for (r = rules; r < END(rules); r++) {
 		if ((!r->title || strstr(title, r->title))
 				&& (!r->id || strstr(appid, r->id))) {
+			/* instance >= 0: apply only to the n-th live client matching
+			 * the same id/title (rules are applied once, at creation) */
+			if (r->instance >= 0) {
+				n = 0;
+				wl_list_for_each(cc, &clients, link) {
+					if (cc != c
+							&& (!r->title || strstr(client_get_title(cc), r->title))
+							&& (!r->id || strstr(client_get_appid(cc), r->id)))
+						n++;
+				}
+				if (n != r->instance)
+					continue;
+			}
+			if (r->title)
+				c->rules_pending = 0; /* title was already good, nothing left to wait for */
 			c->isfloating = r->isfloating;
 			newtags |= r->tags;
 			i = 0;
 			wl_list_for_each(m, &mons, link) {
-				if (r->monitor == i++)
+				if (r->monitor >= 0 && r->monitor == i++)
 					mon = m;
 			}
 		}
@@ -630,11 +769,19 @@ arrange(Monitor *m)
 					|| wl_list_empty(&c->image_capture_source->resources)));
 	}
 
+	/* The pre-rendered backdrop blur has no geometry of its own to keep in
+	 * sync, so it can be enabled right away */
+	if (blur) {
+		wlr_scene_node_set_enabled(&m->blur_layer->node, 1);
+	}
+
 	strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol));
 
 	if (m->lt[m->sellt]->arrange)
 		m->lt[m->sellt]->arrange(m);
 
+	/* The scene graph (and with it the decorations, see applygeom()) is
+	 * updated by the transaction, not here */
 	transactionschedule();
 }
 
@@ -646,6 +793,7 @@ arrangelayer(Monitor *m, struct wl_list *list, struct wlr_box *usable_area, int 
 
 	wl_list_for_each(l, list, link) {
 		struct wlr_layer_surface_v1 *layer_surface = l->layer_surface;
+		int surf_w, surf_h;
 
 		if (!layer_surface->initialized)
 			continue;
@@ -655,6 +803,49 @@ arrangelayer(Monitor *m, struct wl_list *list, struct wlr_box *usable_area, int 
 
 		wlr_scene_layer_surface_v1_configure(l->scene_layer, &full_area, usable_area);
 		wlr_scene_node_set_position(&l->popups->node, l->scene->node.x, l->scene->node.y);
+
+		surf_w = layer_surface->surface->current.width;
+		surf_h = layer_surface->surface->current.height;
+
+		if (l->blur) {
+			wlr_scene_node_set_position(&l->blur->node, 0, 0);
+			wlr_scene_blur_set_size(l->blur, surf_w, surf_h);
+			wlr_scene_blur_set_should_only_blur_bottom_layer(l->blur, blur_xray_enabled);
+		}
+
+		if (l->shadow && surf_w > 0 && surf_h > 0) {
+			/* Same geometry as a client's shadow (update_client_decorations):
+			 * the box around the surface, plus a clipped region carving the
+			 * surface itself out. Both take the surface's per-corner radii from
+			 * layer_corner_radii(): the shadow rounds the corners the buffer
+			 * rounds and never fills one that its rounding leaves open. The node
+			 * is a child of l->scene, so everything is expressed relative to the
+			 * surface's box. */
+			struct wlr_box surf = {
+				.x = l->scene->node.x, .y = l->scene->node.y,
+				.width = surf_w, .height = surf_h,
+			};
+			struct fx_corner_radii corners = layer_corner_radii(&surf, &m->m);
+			int sigma = (int)round(shadow_blur_sigma);
+			struct wlr_box box = {
+				.x = surf.x - sigma, .y = surf.y - sigma,
+				.width = surf.width + sigma * 2,
+				.height = surf.height + sigma * 2,
+			};
+			/* Not clipped to the monitor, for the same reason as a client's
+			 * shadow: the scene is shared, and each output draws its share of
+			 * the ring, so cutting it here only leaves a shadowless seam */
+			wlr_scene_node_set_position(&l->shadow->node,
+					box.x - surf.x, box.y - surf.y);
+			wlr_scene_shadow_set_size(l->shadow, box.width, box.height);
+			wlr_scene_shadow_set_corner_radii(l->shadow, corners);
+			wlr_scene_shadow_set_clipped_region(l->shadow,
+					(struct clipped_region) {
+						.area = { surf.x - box.x, surf.y - box.y,
+								surf.width, surf.height },
+						.corners = corners,
+					});
+		}
 	}
 }
 
@@ -762,12 +953,19 @@ buttonpress(struct wl_listener *listener, void *data)
 			break;
 
 		/* Change focus if the button was _pressed_ over a client
-		   or a layer surface with on-demand keyboard interactivity */
-		xytonode(cursor->x, cursor->y, NULL, &c, &l, NULL, NULL);
-		if (c && (!client_is_unmanaged(c) || client_wants_focus(c))) {
-			focusclient(c, NULL, 1);
-		} else if (l && l->layer_surface->current.keyboard_interactive) {
-			focusclient(NULL, l, 0);
+		   or a layer surface with on-demand keyboard interactivity.
+		   Skip this while a client holds a pointer grab (an XDG popup such
+		   as a Firefox menu, or a drag): the button event is forwarded
+		   through that grab below, so the grabbing client - which may have
+		   "disable popup auto-hide" - decides whether to dismiss its own
+		   popup, instead of us destroying it behind its back. */
+		if (seat->pointer_state.grab == seat->pointer_state.default_grab) {
+			xytonode(cursor->x, cursor->y, NULL, &c, &l, NULL, NULL);
+			if (c && (!client_is_unmanaged(c) || client_wants_focus(c))) {
+				focusclient(c, NULL, 1);
+			} else if (l && l->layer_surface->current.keyboard_interactive) {
+				focusclient(NULL, l, 0);
+			}
 		}
 
 		keyboard = wlr_seat_get_keyboard(seat);
@@ -806,12 +1004,16 @@ buttonpress(struct wl_listener *listener, void *data)
 void
 capturerequest(struct wl_listener *listener, void *data)
 {
-	struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request *request = data;
+	struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_event *request = data;
 	Client *view = request->toplevel_handle->data;
 
 	if (!view->image_capture_source) {
+		// 1.0: the picture the window has on screen, which is what a screenshot
+		// of a window is for. The scale is the recorder's business — a wlroots
+		// source takes it at creation — and dwl has no line for it
 		view->image_capture_source = wlr_ext_image_capture_source_v1_create_with_scene_node(
-				&view->image_capture_scene->tree.node, event_loop, alloc, drw);
+				&view->image_capture_scene->tree.node, event_loop, alloc, drw,
+				1.0);
 		if (!view->image_capture_source)
 			return;
 	}
@@ -834,15 +1036,18 @@ checkidleinhibitor(struct wlr_surface *exclude)
 	int inhibited = 0, unused_lx, unused_ly;
 	struct wlr_idle_inhibitor_v1 *inhibitor;
 	wl_list_for_each(inhibitor, &idle_inhibit_mgr->inhibitors, link) {
-		struct wlr_surface *surface = wlr_surface_get_root_surface(inhibitor->surface);
-		struct wlr_scene_tree *tree = surface->data;
-		/* Only one inhibitor is being destroyed: its surface may have others */
-		if (exclude == inhibitor->surface) {
-			exclude = NULL;
+		struct wlr_surface *surface;
+		struct wlr_scene_tree *tree;
+
+		/* wlroots can store a NULL surface for an inhibitor created for a
+		 * surface whose resource is already gone */
+		if (inhibitor->surface == NULL) {
 			continue;
 		}
-		if (bypass_surface_visibility || (!tree
-				|| wlr_scene_node_coords(&tree->node, &unused_lx, &unused_ly))) {
+		surface = wlr_surface_get_root_surface(inhibitor->surface);
+		tree = surface->data;
+		if (exclude != surface && (bypass_surface_visibility || (!tree
+				|| wlr_scene_node_coords(&tree->node, &unused_lx, &unused_ly)))) {
 			inhibited = 1;
 			break;
 		}
@@ -855,13 +1060,18 @@ void
 cleanup(void)
 {
 	char **name;
-
+	int i;
 	cleanuplisteners();
 #ifdef XWAYLAND
 	wlr_xwayland_destroy(xwayland);
 	xwayland = NULL;
 #endif
 	wl_display_destroy_clients(dpy);
+	for (i = 0; i < autostart_pid_count; i++)
+		if (autostart_pids[i] > 0) {
+			kill(-autostart_pids[i], SIGTERM);
+			waitpid(autostart_pids[i], NULL, 0);
+		}
 	if (child_pid > 0) {
 		kill(-child_pid, SIGTERM);
 		waitpid(child_pid, NULL, 0);
@@ -925,8 +1135,14 @@ cleanupmon(struct wl_listener *listener, void *data)
 	m->wlr_output->data = NULL;
 	wlr_output_layout_remove(output_layout, m->wlr_output);
 
+	free(m->pertag);
 	closemon(m);
 	wlr_scene_node_destroy(&m->fullscreen_bg->node);
+
+	if (blur) {
+		wlr_scene_node_destroy(&m->blur_layer->node);
+	}
+
 	free(m);
 }
 
@@ -997,6 +1213,33 @@ closemon(Monitor *m)
 	printstatus();
 }
 
+/* The optimized blur caches the blurred backdrop of an output. Whenever the
+ * backdrop changes (a wallpaper commits, unmaps or goes away) the cache has to
+ * be invalidated, otherwise the blur keeps showing the old backdrop - the
+ * wallpaper's death would leave its colors behind in every window.
+ *
+ * The monitor is taken from the layer surface's output, not from l->mon: the
+ * latter can be stale (the monitor may already be gone) at destroy time. */
+static void
+mark_optimized_blur_dirty(struct wlr_layer_surface_v1 *layer_surface)
+{
+	Monitor *mon;
+
+	if (!blur || !layer_surface || !layer_surface->output) {
+		return;
+	}
+
+	mon = layer_surface->output->data;
+	if (!mon) {
+		return;
+	}
+
+	if (layer_surface->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND ||
+			layer_surface->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM) {
+		wlr_scene_optimized_blur_mark_dirty(mon->blur_layer);
+	}
+}
+
 void
 commitlayersurfacenotify(struct wl_listener *listener, void *data)
 {
@@ -1021,6 +1264,12 @@ commitlayersurfacenotify(struct wl_listener *listener, void *data)
 		return;
 	l->mapped = layer_surface->surface->mapped;
 	wlr_scene_node_set_enabled(&l->scene->node, l->mapped);
+
+	if (blur) {
+		// Rerender the optimized blur on change
+		struct wlr_layer_surface_v1 *wlr_layer_surface = l->layer_surface;
+		mark_optimized_blur_dirty(wlr_layer_surface);
+	}
 
 	if (scene_layer != l->scene->node.parent) {
 		wlr_scene_node_reparent(&l->scene->node, scene_layer);
@@ -1058,6 +1307,7 @@ void
 commitnotify(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, commit);
+	struct wlr_box bounds;
 
 	if (c->surface.xdg->initial_commit) {
 		/*
@@ -1091,23 +1341,63 @@ commitnotify(struct wl_listener *listener, void *data)
 		wl_event_loop_add_idle(event_loop, refocuspointer, NULL);
 	}
 
+	/* The transaction decides whether this buffer is the size we asked for;
+	 * it has to see every commit, the subscription can't be skipped */
 	transactioncommit(c, c->resize_serial && c->surface.xdg->current.configure_serial
 			>= c->resize_serial);
-	resize(c, c->geom, (c->isfloating && !c->isfullscreen));
+
+	/* resize() rebuilds the window decorations (blur/shadow/corner radius)
+	 * through update_client_decorations(), so unlike upstream we don't run it
+	 * on every surface commit (frame commits: cursor blink, animations,
+	 * scrolling would pay that cost for nothing, plus the configure and ack
+	 * that client_set_size() sends each time). Call it when it would actually
+	 * change something: the size the client committed is not the one we
+	 * configured it with, or the size hints it reports now would be clamped
+	 * by applysizehints() (upstream re-applied them on every commit through
+	 * applybounds(), a client may update its min/max hints without resizing). */
+	bounds = c->geom;
+	applysizehints(c, &bounds);
+	if ((int32_t)(c->geom.width - 2 * c->bw) != c->surface.xdg->toplevel->current.width
+			|| (int32_t)(c->geom.height - 2 * c->bw) != c->surface.xdg->toplevel->current.height
+			|| bounds.width != c->geom.width || bounds.height != c->geom.height)
+		resize(c, c->geom, (c->isfloating && !c->isfullscreen));
+}
+
+/* The surface commit of a popup. wlroots no longer sends the surface through the event
+ * data (482d6e53 "set wl_signal data to NULL when unused"), so
+ * the popup is kept in the listener struct itself: with data == NULL, the first
+ * version of the handler crashed on a popup's first commit. The listeners'
+ * undo lives in the xdg_surface destroy. */
+struct PopupCommit {
+	struct wl_listener commit;
+	struct wl_listener destroy;
+	struct wlr_xdg_surface *base;
+};
+
+static void
+destroypopupcommit(struct wl_listener *listener, void *data)
+{
+	struct PopupCommit *pc = wl_container_of(listener, pc, destroy);
+
+	wl_list_remove(&pc->commit.link);
+	wl_list_remove(&pc->destroy.link);
+	free(pc);
 }
 
 void
 commitpopup(struct wl_listener *listener, void *data)
 {
-	struct wlr_surface *surface = data;
-	struct wlr_xdg_popup *popup = wlr_xdg_popup_try_from_wlr_surface(surface);
-	Popup *p = wl_container_of(listener, p, commit);
+	struct PopupCommit *pc = wl_container_of(listener, pc, commit);
+	struct wlr_xdg_surface *base = pc->base;
+	struct wlr_xdg_popup *popup = base->popup;
 	LayerSurface *l = NULL;
 	Client *c = NULL;
 	struct wlr_box box;
 	int type = -1;
 
-	if (!popup->base->initial_commit)
+	/* the popup may have already been destroyed, and the xdg_surface role
+	 * cleared, before a later commit of the surface */
+	if (popup == NULL || !base->initial_commit)
 		return;
 
 	type = toplevel_from_wlr_surface(popup->base->surface, &c, &l);
@@ -1125,7 +1415,31 @@ commitpopup(struct wl_listener *listener, void *data)
 	box.x -= (type == LayerShell ? l->scene->node.x : c->geom.x - c->surface.xdg->geometry.x);
 	box.y -= (type == LayerShell ? l->scene->node.y : c->geom.y - c->surface.xdg->geometry.y);
 	wlr_xdg_popup_unconstrain_from_box(popup, &box);
-	destroypopup(&p->destroy, NULL);
+
+
+	/* A blur behind the popup, when the parent window (or layer surface) has
+	 * one: the node is a child of the popup scene tree, below its content, so
+	 * it samples whatever is rendered behind the menu/tooltip. Its size follows
+	 * the popup's geometry in output_configure_scene, which also deliberately
+	 * leaves it unmasked (see there why). The pointer is stashed in
+	 * popup->base->data (unused for popups). */
+	if (blur && ((c && c->decor) || (l && l->blur))) {
+		struct wlr_scene_blur *pblur = wlr_scene_blur_create(
+				popup->base->surface->data, 0, 0);
+		wlr_scene_node_lower_to_bottom(&pblur->node);
+		wlr_scene_blur_set_should_only_blur_bottom_layer(pblur, 0);
+		/* Round the blurred backdrop so it follows the rounded corners the
+		 * client draws on the menu/tooltip, matching the corner radius used
+		 * for the windows' own blur (see update_client_decorations). */
+		wlr_scene_blur_set_corner_radius(pblur, corner_radius);
+		popup->base->data = pblur;
+	}
+
+	/* Only the initial commit needs these listeners: the popup is set up, and
+	 * both go away with it */
+	wl_list_remove(&pc->commit.link);
+	wl_list_remove(&pc->destroy.link);
+	free(pc);
 }
 
 void
@@ -1141,12 +1455,25 @@ createdecoration(struct wl_listener *listener, void *data)
 	requestdecorationmode(&c->set_decoration_mode, deco);
 }
 
+/* Keeps the inhibitor's surface with the listener: wlroots >= 0.21 emits
+ * NULL as the destroy signal data, so the surface cannot be taken from `data`. */
+struct IdleInhibitor {
+	struct wl_listener listener;
+	struct wlr_surface *surface;
+};
+
 void
 createidleinhibitor(struct wl_listener *listener, void *data)
 {
 	struct wlr_idle_inhibitor_v1 *idle_inhibitor = data;
-	struct wl_listener *destroy = ecalloc(1, sizeof(*destroy));
-	LISTEN(&idle_inhibitor->events.destroy, destroy, destroyidleinhibitor);
+	struct IdleInhibitor *idle = ecalloc(1, sizeof(*idle));
+	if (!idle) {
+		return;
+	}
+
+	idle->surface = idle_inhibitor->surface;
+	idle->listener.notify = destroyidleinhibitor;
+	wl_signal_add(&idle_inhibitor->events.destroy, &idle->listener);
 
 	checkidleinhibitor(NULL);
 }
@@ -1226,6 +1553,29 @@ createlayersurface(struct wl_listener *listener, void *data)
 			< ZWLR_LAYER_SHELL_V1_LAYER_TOP ? layers[LyrTop] : scene_layer);
 	l->scene->node.data = l->popups->node.data = l;
 
+	/* a layer-shell is not a Client: it closes spawn_client, otherwise the harness
+	 * waits forever (see test-control.c) */
+	test_layer_created(surface);
+
+	/* The shadow of a layer surface (fuzzel, notifications, bars). It is
+	 * created before the blur and lowered right away, so the blur below it —
+	 * created next and lowered in turn — ends up the bottom-most node, just
+	 * like a client's (see mapnotify): the blur must not sample the shadow of
+	 * its own surface. shadow_layers = 0 keeps layer surfaces shadowless and
+	 * ignore_list matches the layer namespace. */
+	if (shadow && shadow_layers
+			&& !in_shadow_ignore_list(layer_surface->namespace)) {
+		l->shadow = wlr_scene_shadow_create(l->scene, 0, 0, corner_radius,
+				shadow_blur_sigma, shadow_layers_color);
+		wlr_scene_node_lower_to_bottom(&l->shadow->node);
+	}
+
+	if (blur && layer_surface->pending.layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP) {
+		l->blur = wlr_scene_blur_create(l->scene, 0, 0);
+		/* Lower the blur below the layer surface */
+		wlr_scene_node_lower_to_bottom(&l->blur->node);
+	}
+
 	wl_list_insert(&l->mon->layers[layer_surface->pending.layer],&l->link);
 	wlr_surface_send_enter(surface, layer_surface->output);
 }
@@ -1288,6 +1638,18 @@ createmon(struct wl_listener *listener, void *data)
 		}
 	}
 
+	m->pertag = calloc(1, sizeof(Pertag));
+	m->pertag->curtag = m->pertag->prevtag = 1;
+
+	for (i = 0; i <= TAGCOUNT; i++) {
+		m->pertag->nmasters[i] = m->nmaster;
+		m->pertag->mfacts[i] = m->mfact;
+
+		m->pertag->ltidxs[i][0] = m->lt[0];
+		m->pertag->ltidxs[i][1] = m->lt[1];
+		m->pertag->sellts[i] = m->sellt;
+	}
+
 	/* The mode is a tuple of (width, height, refresh rate), and each
 	 * monitor supports only a specific set of modes. We just pick the
 	 * monitor's preferred mode; a more sophisticated compositor would let
@@ -1322,6 +1684,12 @@ createmon(struct wl_listener *listener, void *data)
 	m->fullscreen_bg = wlr_scene_rect_create(layers[LyrFS], 0, 0, fullscreen_bg);
 	wlr_scene_node_set_enabled(&m->fullscreen_bg->node, 0);
 
+	if (blur) {
+		m->blur_layer = wlr_scene_optimized_blur_create(&scene->tree, 0, 0);
+		wlr_scene_node_reparent(&m->blur_layer->node, layers[LyrBlur]);
+		wlr_scene_node_set_enabled(&m->blur_layer->node, 0);
+	}
+
 	/* Adds this to the output layout in the order it was configured.
 	 *
 	 * The output layout utility automatically adds a wl_output global to the
@@ -1334,7 +1702,6 @@ createmon(struct wl_listener *listener, void *data)
 		updatemons(NULL, NULL);
 		return;
 	}
-
 	if (m->m.x == -1 && m->m.y == -1)
 		wlr_output_layout_add_auto(output_layout, wlr_output);
 	else
@@ -1351,7 +1718,11 @@ createnotify(struct wl_listener *listener, void *data)
 	/* Allocate a Client for this surface */
 	c = toplevel->base->data = ecalloc(1, sizeof(*c));
 	c->surface.xdg = toplevel->base;
+	c->rules_pending = 1;
 	c->bw = borderpx;
+	c->id = ++test_client_id_counter;
+	wl_client_get_credentials(toplevel->base->client->client, &c->pid, NULL, NULL);
+	test_client_created(c);
 
 	LISTEN(&toplevel->base->surface->events.commit, &c->commit, commitnotify);
 	LISTEN(&toplevel->base->surface->events.map, &c->map, mapnotify);
@@ -1422,9 +1793,11 @@ createpopup(struct wl_listener *listener, void *data)
 	/* This event is raised when a client (either xdg-shell or layer-shell)
 	 * creates a new popup. */
 	struct wlr_xdg_popup *popup = data;
-	Popup *p = ecalloc(1, sizeof(*p));
-	LISTEN(&popup->base->surface->events.commit, &p->commit, commitpopup);
-	LISTEN(&popup->events.destroy, &p->destroy, destroypopup);
+	struct PopupCommit *pc = ecalloc(1, sizeof(*pc));
+
+	pc->base = popup->base;
+	LISTEN(&popup->base->surface->events.commit, &pc->commit, commitpopup);
+	LISTEN(&popup->base->events.destroy, &pc->destroy, destroypopupcommit);
 }
 
 void
@@ -1510,17 +1883,27 @@ destroydrag(struct wl_listener *listener, void *data)
 void
 destroyidleinhibitor(struct wl_listener *listener, void *data)
 {
-	/* `data` is the wlr_surface of the idle inhibitor being destroyed,
-	 * at this point the idle inhibitor is still in the list of the manager */
-	checkidleinhibitor(data);
+	/* The surface is kept in the listener: wlroots >= 0.21 emits NULL as the
+	 * destroy signal data. The inhibitor is still in the manager's list here,
+	 * so its surface has to be excluded from the check. A client may create
+	 * the inhibitor for a surface whose resource is already gone (wlroots
+	 * stores NULL then), so the surface can be NULL. */
+	struct IdleInhibitor *idle = wl_container_of(listener, idle, listener);
+	if (idle->surface != NULL) {
+		checkidleinhibitor(wlr_surface_get_root_surface(idle->surface));
+	} else {
+		checkidleinhibitor(NULL);
+	}
 	wl_list_remove(&listener->link);
-	free(listener);
+	free(idle);
 }
 
 void
 destroylayersurfacenotify(struct wl_listener *listener, void *data)
 {
 	LayerSurface *l = wl_container_of(listener, l, destroy);
+
+	/* BUG REINTRODUS (test) */
 
 	wl_list_remove(&l->link);
 	wl_list_remove(&l->destroy.link);
@@ -1599,6 +1982,8 @@ destroynotify(struct wl_listener *listener, void *data)
 {
 	/* Called when the xdg_toplevel is destroyed. */
 	Client *c = wl_container_of(listener, c, destroy);
+	/* A pending move/resize will no longer receive applygeom() */
+	test_geom_aborted(c);
 	wl_list_remove(&c->destroy.link);
 	wl_list_remove(&c->set_title.link);
 	wl_list_remove(&c->fullscreen.link);
@@ -1638,15 +2023,6 @@ destroypointerconstraint(struct wl_listener *listener, void *data)
 
 	wl_list_remove(&pointer_constraint->destroy.link);
 	free(pointer_constraint);
-}
-
-void
-destroypopup(struct wl_listener *listener, void *data)
-{
-	Popup *p = wl_container_of(listener, p, destroy);
-	wl_list_remove(&p->commit.link);
-	wl_list_remove(&p->destroy.link);
-	free(p);
 }
 
 void
@@ -1703,11 +2079,7 @@ focusclient(Client *c, LayerSurface *l, int lift)
 	if (c && client_surface(c) == old)
 		return;
 
-	if ((old_client_type = toplevel_from_wlr_surface(old, &old_c, &old_l)) == XDGShell) {
-		struct wlr_xdg_popup *popup, *tmp;
-		wl_list_for_each_safe(popup, tmp, &old_c->surface.xdg->popups, link)
-			wlr_xdg_popup_destroy(popup);
-	}
+	old_client_type = toplevel_from_wlr_surface(old, &old_c, &old_l);
 
 	/* Put the new client atop the focus stack and select its monitor */
 	if (c && !client_is_unmanaged(c)) {
@@ -1720,10 +2092,10 @@ focusclient(Client *c, LayerSurface *l, int lift)
 		 * handling a drag operation */
 		if (!(old_l && old_l->layer_surface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE)
 				&& !seat->drag)
-			client_set_border_color(c, focuscolor);
+			update_client_decorations(c);
 	}
 
-	/* If an overlay is focused, don't focus or activate the client,
+/* If an overlay is focused, don't focus or activate the client,
 	 * but only update its position in fstack to render its border with focuscolor
 	 * and focus it after the overlay is closed. */
 	if (!l && old && (!c || client_surface(c) != old)
@@ -1736,7 +2108,7 @@ focusclient(Client *c, LayerSurface *l, int lift)
 	if (focused_client && focused_client != c && !(c && client_is_unmanaged(c))) {
 		struct wlr_surface *s = client_surface(focused_client);
 		if (c)
-			client_set_border_color(focused_client, bordercolor);
+			update_client_decorations(focused_client);
 		if (s && s->mapped)
 			client_activate_surface(s, 0);
 		focused_client = NULL;
@@ -1892,7 +2264,7 @@ incnmaster(const Arg *arg)
 {
 	if (!arg || !selmon)
 		return;
-	selmon->nmaster = MAX(selmon->nmaster + arg->i, 0);
+	selmon->nmaster = selmon->pertag->nmasters[selmon->pertag->curtag] = MAX(selmon->nmaster + arg->i, 0);
 	arrange(selmon);
 }
 
@@ -2092,23 +2464,42 @@ mapnotify(struct wl_listener *listener, void *data)
 	Client *p = NULL;
 	Client *w, *c = wl_container_of(listener, c, map);
 	Monitor *m;
-	int i;
+	int cascades;
+	Client *cc;
 
 	struct wlr_ext_foreign_toplevel_handle_v1_state foreign_toplevel_state = {
 		.app_id = client_get_appid(c),
 		.title = client_get_title(c),
 	};
 
-	/* Create scene tree for this client and its border */
-	c->scene = client_surface(c)->data = wlr_scene_tree_create(layers[LyrTile]);
+	/* Create scene tree for this client: for a managed one the tree is the
+	 * client's decoration, which creates the border, the shadow and the blur
+	 * nodes under it and the four plain borders above it; the surface goes
+	 * between them (see wlr_scene_decoration_content()). An unmanaged client
+	 * (X11 override-redirect) has no decoration at all. */
+	struct wlr_scene_tree *content = NULL;
+	if (client_is_unmanaged(c)) {
+		c->scene = wlr_scene_tree_create(layers[LyrTile]);
+		content = c->scene;
+	} else {
+		c->decor = wlr_scene_decoration_create(layers[LyrTile]);
+		c->scene = wlr_scene_decoration_tree(c->decor);
+		content = wlr_scene_decoration_content(c->decor);
+	}
+	client_surface(c)->data = c->scene;
 	/* Enabled later by a call to arrange() */
 	wlr_scene_node_set_enabled(&c->scene->node, client_is_unmanaged(c));
 	c->scene_surface = c->type == XDGShell
-			? wlr_scene_xdg_surface_create(c->scene, c->surface.xdg)
-			: wlr_scene_subsurface_tree_create(c->scene, client_surface(c));
+			? wlr_scene_xdg_surface_create(content, c->surface.xdg)
+			: wlr_scene_subsurface_tree_create(content, client_surface(c));
 	c->scene->node.data = c->scene_surface->node.data = c;
 
 	client_get_geometry(c, &c->geom);
+
+	/* Effects that apply to both XDG and Xwayland clients. Set here (and not in
+	 * the client constructors) so a new client type cannot miss them */
+	c->opacity = opacity;
+	c->corner_radius = corner_radius;
 
 	/* Handle unmanaged clients first so we can return prior create borders */
 	if (client_is_unmanaged(c)) {
@@ -2120,10 +2511,20 @@ mapnotify(struct wl_listener *listener, void *data)
 		goto unset_fullscreen;
 	}
 
-	for (i = 0; i < 4; i++) {
-		c->border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-				c->isurgent ? urgentcolor : bordercolor);
-		c->border[i]->node.data = c;
+	/* Where the borders come from: the decoration draws them (see
+	 * wlr_scene_decoration_create()). What is left here is the bookkeeping the
+	 * frame stats want, which used to be "the node was not created". */
+	if (corner_radius <= 0 && c->mon != NULL) {
+		struct wlr_frame_stats *stats = wlr_output_frame_stats(c->mon->wlr_output);
+		if (stats != NULL) {
+			stats->corner_no_round++;
+		}
+	}
+	if (!shadow && c->mon != NULL) {
+		struct wlr_frame_stats *stats = wlr_output_frame_stats(c->mon->wlr_output);
+		if (stats != NULL) {
+			stats->shadow_no_node++;
+		}
 	}
 
 	/* Initialize client geometry with room for border */
@@ -2138,7 +2539,11 @@ mapnotify(struct wl_listener *listener, void *data)
 	}
 
 	/* Insert this client into client lists. */
-	wl_list_insert(&clients, &c->link);
+	if (clients.prev)
+		/* tile at the bottom */
+		wl_list_insert(clients.prev, &c->link);
+	else
+		wl_list_insert(&clients, &c->link);
 	wl_list_insert(&fstack, &c->flink);
 
 	c->foreign_toplevel_handle = wlr_ext_foreign_toplevel_handle_v1_create(
@@ -2162,7 +2567,54 @@ mapnotify(struct wl_listener *listener, void *data)
 	} else {
 		applyrules(c);
 	}
+
+	/* Never cascade a window that is or is about to become fullscreen.
+	 * Firefox maps the window used for a fullscreen video (and kiosk mode) as
+	 * a *new* toplevel that requests fullscreen in its initial commit:
+	 * setfullscreen() has already set c->isfullscreen by then and returned
+	 * early on the unmapped surface, so the box the client will fill is only
+	 * known later. Capping and offsetting it here would leave a "fullscreen"
+	 * window at maxfloat size, shifted by the cascade; mpv does not map a new
+	 * toplevel, which is why it was unaffected. client_wants_fullscreen()
+	 * covers the requests that have not reached setfullscreen() yet, i.e. the
+	 * client wants fullscreen but c->isfullscreen is still unset. */
+	if (!c->isfullscreen && !client_wants_fullscreen(c)) {
+		/* Floating windows: cap the size at maxfloat of the workarea (a
+			* workspace-sized float looks tiled, hiding the next window underneath),
+			* never enlarging windows the client requested smaller. Center the
+			* window on its monitor instead of trusting a geometry (such as x=0,y=0)
+			* that can land almost entirely outside the workarea of a secondary
+			* monitor, leaving a 1px sliver. Each new float is offset floatstep px
+			* down-right from the center for each float already open on the monitor,
+			* so stacked windows stay visible. resize() -> applybounds() still
+			* enforces the client's min/max size hints, so the cap can't produce
+			* tiny windows. X11 clients request their own position, so leave those
+			* alone. */
+#ifdef XWAYLAND
+		if (c->isfloating && !client_is_x11(c) && c->mon) {
+#else
+		if (c->isfloating && c->mon) {
+#endif
+			c->geom.width = MIN(c->geom.width, (int)(c->mon->w.width * maxfloat));
+			c->geom.height = MIN(c->geom.height, (int)(c->mon->w.height * maxfloat));
+			cascades = 0;
+			wl_list_for_each(cc, &clients, link)
+				if (cc != c && cc->isfloating && cc->mon == c->mon)
+					cascades++;
+			/* Keep the cascade inside the workarea */
+			cascades = MIN(cascades, MAX(0, c->mon->w.width - c->geom.width) / floatstep);
+			cascades = MIN(cascades, MAX(0, c->mon->w.height - c->geom.height) / floatstep);
+			c->geom.x = c->mon->w.x + (c->mon->w.width - c->geom.width) / 2 + cascades * floatstep;
+			c->geom.y = c->mon->w.y + (c->mon->w.height - c->geom.height) / 2 + cascades * floatstep;
+			resize(c, c->geom, 0);
+		}
+	}
 	printstatus();
+
+	update_client_decorations(c);
+
+	/* The window arrives with its decoration, so the fade covers both */
+	open_animation_start(c);
 
 unset_fullscreen:
 	m = c->mon ? c->mon : xytomon(c->geom.x, c->geom.y);
@@ -2308,8 +2760,24 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			.width = grabc->geom.width, .height = grabc->geom.height}, 1);
 		return;
 	} else if (cursor_mode == CurResize) {
-		resize(grabc, (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
-			.width = (int)round(cursor->x) - grabc->geom.x, .height = (int)round(cursor->y) - grabc->geom.y}, 1);
+		/* Resize by moving only the grabbed edges; the opposite
+		 * edges (and their coordinates) stay fixed. */
+		struct wlr_box g = grab_geom;
+		int mx = (int)round(cursor->x) - grab_x0;
+		int my = (int)round(cursor->y) - grab_y0;
+		if (grab_left) {
+			g.x += mx;
+			g.width -= mx;
+		} else {
+			g.width += mx;
+		}
+		if (grab_top) {
+			g.y += my;
+			g.height -= my;
+		} else {
+			g.height += my;
+		}
+		resize(grabc, g, 1);
 		return;
 	}
 
@@ -2371,12 +2839,20 @@ moveresize(const Arg *arg)
 		break;
 	case CurResize:
 		cursor_mode = CurResize;
-		/* Doesn't work for X11 output - the next absolute motion event
-		 * returns the cursor to where it started */
-		wlr_cursor_warp_closest(cursor, NULL,
-				grabc->geom.x + grabc->geom.width,
-				grabc->geom.y + grabc->geom.height);
-		wlr_cursor_set_xcursor(cursor, cursor_mgr, "se-resize");
+		/* Remember the grab point and initial geometry; the window
+		 * only changes size by the amount the cursor has *moved*
+		 * since the grab, so pressing doesn't shrink it to the cursor.
+		 * The grabbed edges move, the opposite edges stay put
+		 * (dragging the left edge left grows the window leftwards,
+		 * dragging the right edge left shrinks it). */
+		grab_x0 = (int)round(cursor->x);
+		grab_y0 = (int)round(cursor->y);
+		grab_geom = grabc->geom;
+		grab_left = grab_x0 < grab_geom.x + grab_geom.width / 2;
+		grab_top = grab_y0 < grab_geom.y + grab_geom.height / 2;
+		wlr_cursor_set_xcursor(cursor, cursor_mgr,
+			grab_left ? (grab_top ? "nw-resize" : "sw-resize")
+				  : (grab_top ? "ne-resize" : "se-resize"));
 		break;
 	}
 }
@@ -2585,6 +3061,86 @@ quit(const Arg *arg)
 	wl_display_terminate(dpy);
 }
 
+/* Frame time sampling for the test-harness: the samples and the command that
+ * starts/stops it live in test-control.c (included at the end of this file).
+ * Sampling is off unless a perf workload runs, so the GL timer query costs
+ * nothing in normal use. */
+static bool test_perf_sampling;
+static struct wlr_scene_timer *test_perf_timer_next(Monitor *m);
+
+static int64_t
+animation_now(void)
+{
+	struct timespec now;
+
+	if (animation_clock_pinned)
+		return animation_clock_ms;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+void
+open_animation_start(Client *c)
+{
+	if (open_animation_ms <= 0 || c->scene == NULL || c->animation_ms > 0)
+		return;
+
+	c->animation_ms = open_animation_ms;
+	c->animation_start = animation_now();
+	/* The fade is wlroots': the window says where it is in it, nothing here
+	 * knows what a shader is. Set at progress 0 now, so the first frame after
+	 * this is the start of the animation and not the window it will become. */
+	wlr_scene_node_set_animation_fade(&c->scene->node,
+		WLR_SCENE_ANIMATION_FADE_IN, 0.0f);
+}
+
+void
+open_animation_stop(Client *c)
+{
+	if (c->animation_ms <= 0)
+		return;
+	c->animation_ms = 0;
+	/* Progress 1 takes the slot off: the window is drawn as it is */
+	wlr_scene_node_set_animation_fade(&c->scene->node,
+		WLR_SCENE_ANIMATION_FADE_IN, 1.0f);
+}
+
+/* Moves every running animation to the current clock and returns how many are
+ * still running. The slot is the whole state: the scene draws it, and this is
+ * the only place that knows how far along the animation is. */
+int
+animation_update(void)
+{
+	const int64_t now = animation_now();
+	Client *c;
+	int running = 0;
+
+	/* Nothing can be animating and nothing can start: the frame costs one
+	 * comparison, which is what "the effects are off" has to mean here */
+	if (open_animation_ms <= 0 && animations_running <= 0)
+		return 0;
+
+	wl_list_for_each(c, &clients, link) {
+		float progress;
+
+		if (c->animation_ms <= 0)
+			continue;
+
+		progress = (float)(now - c->animation_start) / (float)c->animation_ms;
+		if (progress >= 1.0f) {
+			open_animation_stop(c);
+			continue;
+		}
+
+		wlr_scene_node_set_animation_fade(&c->scene->node,
+			WLR_SCENE_ANIMATION_FADE_IN, progress);
+		running++;
+	}
+
+	animations_running = running;
+	return running;
+}
+
 void
 refocuspointer(void *data)
 {
@@ -2597,15 +3153,44 @@ rendermon(struct wl_listener *listener, void *data)
 	/* This function is called every time an output is ready to display a frame,
 	 * generally at the output's refresh rate (e.g. 60Hz). */
 	Monitor *m = wl_container_of(listener, m, frame);
+	Monitor *m2;
+	struct wlr_scene_output_state_options options = {0};
 	struct timespec now;
+
+	/* Before the frame is decided on, not after: moving an animation damages
+	 * the window, and that damage is what makes this frame worth rendering. */
+	animation_update();
 
 	if (!wlr_scene_output_needs_frame(m->scene_output)) {
 		return;
 	}
 
-	wlr_scene_output_commit(m->scene_output, NULL);
+	output_configure_scene(&m->scene_output->scene->tree.node, m->wlr_output->scale);
+
+	if (test_perf_sampling) {
+		/* A timer of its own, not the same one every frame: the reading of a
+		 * frame is only there once the GPU has finished that frame, and on a
+		 * slow GPU that is more than one frame later. Taking the next slot
+		 * reads the frame that used it and waits for it if it is still
+		 * running, so no sample is lost and the queue cannot grow. */
+		options.timer = test_perf_timer_next(m);
+	}
+
+	wlr_scene_output_commit(m->scene_output, &options);
+	m->frame_count++;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(m->scene_output, &now);
+
+	if (animations_running > 0 && !animation_clock_pinned) {
+		/* The commit consumed the damage the animation produced, so the next
+		 * frame has to be asked for: without this an animation stops at the
+		 * frame it started on. The outputs are asked together — a window that
+		 * moves to another one mid-animation would otherwise freeze there. A
+		 * pinned clock changes nothing between frames, so the scenario that
+		 * pinned it drives those frames itself. */
+		wl_list_for_each(m2, &mons, link)
+			wlr_output_schedule_frame(m2->wlr_output);
+	}
 }
 
 void
@@ -2662,7 +3247,7 @@ resize(Client *c, struct wlr_box geo, int interact)
 		return;
 
 	bbox = interact ? &sgeom : &c->mon->w;
-
+	c->bw = client_decorated(c) ? borderpx : 0;
 	client_set_bounds(c, geo.width, geo.height);
 	c->geom = geo;
 	applybounds(c, bbox);
@@ -2681,7 +3266,8 @@ resize(Client *c, struct wlr_box geo, int interact)
 	 * instead of buffers with the new size at the old position. */
 	if (c->resize_serial) {
 		if (!c->snapshot && c->scene->node.enabled
-				&& (c->snapshot = snapshot(&c->scene_surface->node, c->scene, c)))
+				&& (c->snapshot = wlr_scene_node_snapshot(
+					&c->scene_surface->node, c->scene, c)))
 			wlr_scene_node_set_enabled(&c->scene_surface->node, 0);
 		/* The scene graph doesn't send frame done events to hidden
 		 * surfaces, but the client may be waiting for one to redraw */
@@ -2693,6 +3279,7 @@ resize(Client *c, struct wlr_box geo, int interact)
 void
 run(char *startup_cmd)
 {
+	int i;
 	/* Add a Unix socket to the Wayland display. */
 	const char *socket = wl_display_add_socket_auto(dpy);
 	if (!socket)
@@ -2703,6 +3290,25 @@ run(char *startup_cmd)
 	 * master, etc */
 	if (!wlr_backend_start(backend))
 		die("startup: backend_start");
+
+	/* The control channel for automated testing: only if explicitly
+	 * requested, never by default */
+	if (getenv("DWL_TEST_CONTROL")) {
+		test_control_init(dpy);
+	}
+
+	/* Now that the socket exists and the backend is started, run the autostart
+	 * commands from the config, then the startup command given with -s.
+	 * In test mode autostart is disabled: the wallpaper, dunst and sound
+	 * from the config would end up in captures (and would make `kill_wallpaper` seem
+	 * ineffective, because the background stays started by autostart). The tests
+	 * start what they need themselves, through the control channel. */
+	if (getenv("DWL_TEST_CONTROL")) {
+		wlr_log(WLR_INFO, "test control: autostart disabled");
+	} else {
+		for (i = 0; i < (int)LENGTH(autostart) && autostart[i]; i++)
+			run_autostart(autostart[i]);
+	}
 
 	/* Now that the socket exists and the backend is started, run the startup command */
 	if (startup_cmd) {
@@ -2789,6 +3395,9 @@ void
 setfloating(Client *c, int floating)
 {
 	c->isfloating = floating;
+
+	update_client_decorations(c);
+
 	if (!c->mon || !client_surface(c)->mapped)
 		return;
 	/* If in floating layout do not change the client's layer */
@@ -2809,8 +3418,18 @@ setfullscreen(Client *c, int fullscreen)
 	client_set_fullscreen(c, fullscreen);
 
 	if (fullscreen) {
-		/* Keep the geometry saved when the client became fullscreen */
-		if (!wasfullscreen)
+		/* The client's geometry may already be the fullscreen box by the time
+		 * this request is handled: tile() sized it to fill the monitor, or the
+		 * client committed a fullscreen-sized buffer (commitnotify -> resize()).
+		 * Overwriting c->prev then would make the restore return to the
+		 * fullscreen size instead of the geometry the window had before.
+		 * Only capture prev when the window is not already covering the whole
+		 * monitor, and only once: a second request while fullscreen has nothing
+		 * new to save. */
+		if (!wasfullscreen
+				&& (c->geom.x != c->mon->m.x || c->geom.y != c->mon->m.y
+				|| c->geom.width != c->mon->m.width
+				|| c->geom.height != c->mon->m.height))
 			c->prev = c->geom;
 		resize(c, c->mon->m, 0);
 	} else if (wasfullscreen) {
@@ -2818,6 +3437,7 @@ setfullscreen(Client *c, int fullscreen)
 		 * client positions are set by the user and cannot be recalculated */
 		resize(c, c->prev, 0);
 	}
+
 	arrange(c->mon);
 	printstatus();
 }
@@ -2828,9 +3448,9 @@ setlayout(const Arg *arg)
 	if (!selmon)
 		return;
 	if (!arg || !arg->v || arg->v != selmon->lt[selmon->sellt])
-		selmon->sellt ^= 1;
+		selmon->sellt = selmon->pertag->sellts[selmon->pertag->curtag] ^= 1;
 	if (arg && arg->v)
-		selmon->lt[selmon->sellt] = (Layout *)arg->v;
+		selmon->lt[selmon->sellt] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt] = (Layout *)arg->v;
 	strncpy(selmon->ltsymbol, selmon->lt[selmon->sellt]->symbol, LENGTH(selmon->ltsymbol));
 	arrange(selmon);
 	printstatus();
@@ -2847,7 +3467,7 @@ setmfact(const Arg *arg)
 	f = arg->f < 1.0f ? arg->f + selmon->mfact : arg->f - 1.0f;
 	if (f < 0.1 || f > 0.9)
 		return;
-	selmon->mfact = f;
+	selmon->mfact = selmon->pertag->mfacts[selmon->pertag->curtag] = f;
 	arrange(selmon);
 }
 
@@ -2856,8 +3476,16 @@ setmon(Client *c, Monitor *m, uint32_t newtags)
 {
 	Monitor *oldmon = c->mon;
 
-	if (oldmon == m)
+	if (oldmon == m) {
+		/* Monitor unchanged, but tags may still need updating
+		 * (e.g. when rules are re-applied after a late title) */
+		if (newtags && newtags != c->tags) {
+			c->tags = newtags;
+			if (m)
+				arrange(m);
+		}
 		return;
+	}
 	c->mon = m;
 	if (!c->isfullscreen || wlr_box_empty(&c->prev))
 		c->prev = c->geom;
@@ -2947,6 +3575,13 @@ setup(void)
 	drag_icon = wlr_scene_tree_create(&scene->tree);
 	wlr_scene_node_place_below(&drag_icon->node, &layers[LyrBlock]->node);
 
+	if (blur) {
+		wlr_scene_set_blur_data(scene, blur_data.num_passes, (int)blur_data.radius,
+			blur_data.noise, blur_data.brightness, blur_data.contrast, blur_data.saturation);
+	}
+	blur_xray_enabled = blur_xray;
+	open_animation_ms = open_animation;
+
 	/* Autocreates a renderer, either Pixman, GLES2 or Vulkan for us. The user
 	 * can also specify a renderer using the WLR_RENDERER env var.
 	 * The renderer is responsible for defining the various pixel formats it
@@ -2962,14 +3597,20 @@ setup(void)
 	 * with wlr_scene. */
 	wlr_renderer_init_wl_shm(drw, dpy);
 
-	if (wlr_renderer_get_texture_formats(drw, WLR_BUFFER_CAP_DMABUF)) {
+	/* The dmabuf interface needs a device to describe in its feedback, and a
+	 * software renderer on a machine without a DRM node has none: the
+	 * renderer still advertises dmabuf texture formats, but
+	 * wlr_linux_dmabuf_v1_create_with_renderer() returns NULL, and the scene
+	 * would dereference it. Without the interface clients fall back to wl_shm,
+	 * which is what a headless compositor on such a machine uses. */
+	if ((drm_fd = wlr_renderer_get_drm_fd(drw)) >= 0 &&
+			wlr_renderer_get_texture_formats(drw, WLR_BUFFER_CAP_DMABUF)) {
 		wlr_drm_create(dpy, drw);
 		wlr_scene_set_linux_dmabuf_v1(scene,
 				wlr_linux_dmabuf_v1_create_with_renderer(dpy, 5, drw));
 	}
 
-	if ((drm_fd = wlr_renderer_get_drm_fd(drw)) >= 0 && drw->features.timeline
-			&& backend->features.timeline)
+	if (drm_fd >= 0 && drw->features.timeline && backend->features.timeline)
 		wlr_linux_drm_syncobj_manager_v1_create(dpy, 1, drm_fd);
 
 	/* Autocreates an allocator for us.
@@ -3056,14 +3697,14 @@ setup(void)
 	foreign_toplevel_list = wlr_ext_foreign_toplevel_list_v1_create(dpy,1);
 	ext_foreign_toplevel_image_capture_source_manager_v1 =
             wlr_ext_foreign_toplevel_image_capture_source_manager_v1_create(dpy, 1);
-	wl_signal_add(&ext_foreign_toplevel_image_capture_source_manager_v1->events.new_request,
+	wl_signal_add(&ext_foreign_toplevel_image_capture_source_manager_v1->events.capture_request,
 			&new_foreign_toplevel_capture_request);
 
 	/* Use decoration protocols to negotiate server-side decorations */
 	wlr_server_decoration_manager_set_default_mode(
 			wlr_server_decoration_manager_create(dpy),
 			WLR_SERVER_DECORATION_MANAGER_MODE_SERVER);
-	xdg_decoration_mgr = wlr_xdg_decoration_manager_v1_create(dpy);
+	xdg_decoration_mgr = wlr_xdg_decoration_manager_v1_create(dpy, 2);
 	wl_signal_add(&xdg_decoration_mgr->events.new_toplevel_decoration, &new_xdg_decoration);
 
 	pointer_constraints = wlr_pointer_constraints_v1_create(dpy);
@@ -3082,8 +3723,12 @@ setup(void)
 	 * Xcursor themes to source cursor images from and makes sure that cursor
 	 * images are available at all scale factors on the screen (necessary for
 	 * HiDPI support). Scaled cursors will be loaded with each output. */
-	cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
-	setenv("XCURSOR_SIZE", "24", 1);
+	cursor_mgr = wlr_xcursor_manager_create(cursor_theme, atoi(cursor_size));
+	setenv("XCURSOR_SIZE", cursor_size, 1);
+	if (cursor_theme)
+		setenv("XCURSOR_THEME", cursor_theme, 1);
+	else
+		unsetenv("XCURSOR_THEME");
 
 	/*
 	 * wlr_cursor *only* displays an image on screen. It does not move around
@@ -3156,57 +3801,6 @@ setup(void)
 #endif
 }
 
-struct wlr_scene_node *
-snapshot(struct wlr_scene_node *node, struct wlr_scene_tree *parent, void *data)
-{
-	/* Copy the visible part of a scene graph subtree, keeping references to
-	 * the buffers so that they can be shown after the client changes them */
-	struct wlr_scene_node *child, *copy;
-	struct wlr_scene_tree *tree;
-	struct wlr_scene_rect *rect;
-	struct wlr_scene_buffer *src, *buffer;
-
-	if (!node->enabled)
-		return NULL;
-
-	switch (node->type) {
-	case WLR_SCENE_NODE_TREE:
-		tree = wlr_scene_tree_create(parent);
-		wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link)
-			snapshot(child, tree, data);
-		copy = &tree->node;
-		break;
-	case WLR_SCENE_NODE_RECT:
-		rect = wlr_scene_rect_from_node(node);
-		copy = &wlr_scene_rect_create(parent, rect->width, rect->height, rect->color)->node;
-		break;
-	case WLR_SCENE_NODE_BUFFER:
-		src = wlr_scene_buffer_from_node(node);
-		buffer = wlr_scene_buffer_create(parent, NULL);
-		wlr_scene_buffer_set_dest_size(buffer, src->dst_width, src->dst_height);
-		wlr_scene_buffer_set_opaque_region(buffer, &src->opaque_region);
-		wlr_scene_buffer_set_opacity(buffer, src->opacity);
-		wlr_scene_buffer_set_filter_mode(buffer, src->filter_mode);
-		wlr_scene_buffer_set_transfer_function(buffer, src->transfer_function);
-		wlr_scene_buffer_set_primaries(buffer, src->primaries);
-		wlr_scene_buffer_set_color_encoding(buffer, src->color_encoding);
-		wlr_scene_buffer_set_color_range(buffer, src->color_range);
-		wlr_scene_buffer_set_source_box(buffer, &src->src_box);
-		wlr_scene_buffer_set_transform(buffer, src->transform);
-		wlr_scene_buffer_set_buffer(buffer, src->buffer);
-		copy = &buffer->node;
-		break;
-	default:
-		return NULL;
-	}
-
-	copy->data = data;
-	wlr_scene_node_set_position(copy, node->x, node->y);
-	if (node->parent == parent)
-		wlr_scene_node_place_above(copy, node);
-	return copy;
-}
-
 void
 spawn(const Arg *arg)
 {
@@ -3252,7 +3846,8 @@ tagmon(const Arg *arg)
 void
 tile(Monitor *m)
 {
-	int i, n = 0, mw, my, ty;
+	int i, n = 0, mw, my, ty, g;
+	struct wlr_box w;
 	Client *c;
 
 	wl_list_for_each(c, &clients, link)
@@ -3261,22 +3856,32 @@ tile(Monitor *m)
 	if (n == 0)
 		return;
 
+	/* The usable area, shrunk by the outer gaps */
+	w = m->w;
+	// if (any_out_gaps()) {
+		w.x += out_gaps[3];
+		w.y += out_gaps[0];
+		w.width -= out_gaps[1] + out_gaps[3];
+		w.height -= out_gaps[0] + out_gaps[2];
+	// }
+
+	g = (n == 1) ? 0 : gaps;
 	if (n > m->nmaster)
-		mw = m->nmaster ? (int)roundf(m->w.width * m->mfact) : 0;
+		mw = m->nmaster ? (int)roundf(w.width * m->mfact) : 0;
 	else
-		mw = m->w.width;
+		mw = w.width;
 	i = my = ty = 0;
 	wl_list_for_each(c, &clients, link) {
 		if (!VISIBLEON(c, m) || c->isfloating || c->isfullscreen)
 			continue;
 		if (i < m->nmaster) {
-			resize(c, (struct wlr_box){.x = m->w.x, .y = m->w.y + my, .width = mw,
-				.height = (m->w.height - my) / (MIN(n, m->nmaster) - i)}, 0);
-			my += c->geom.height;
+			resize(c, (struct wlr_box){.x = w.x, .y = w.y + my, .width = mw - g,
+				.height = (w.height - my) / (MIN(n, m->nmaster) - i)}, 0);
+			my += c->geom.height + g;
 		} else {
-			resize(c, (struct wlr_box){.x = m->w.x + mw, .y = m->w.y + ty,
-				.width = m->w.width - mw, .height = (m->w.height - ty) / (n - i)}, 0);
-			ty += c->geom.height;
+			resize(c, (struct wlr_box){.x = w.x + mw, .y = w.y + ty,
+				.width = w.width - mw, .height = (w.height - ty) / (n - i)}, 0);
+			ty += c->geom.height + g;
 		}
 		i++;
 	}
@@ -3317,8 +3922,28 @@ void
 toggleview(const Arg *arg)
 {
 	uint32_t newtagset;
+	size_t i;
 	if (!(newtagset = selmon ? selmon->tagset[selmon->seltags] ^ (arg->ui & TAGMASK) : 0))
 		return;
+
+	if (newtagset == (uint32_t)~0) {
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+		selmon->pertag->curtag = 0;
+	}
+
+	/* test if the user did not select the same tag */
+	if (!(newtagset & 1 << (selmon->pertag->curtag - 1))) {
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+		for (i = 0; !(newtagset & 1 << i); i++) ;
+		selmon->pertag->curtag = i + 1;
+	}
+
+	/* apply settings for this view */
+	selmon->nmaster = selmon->pertag->nmasters[selmon->pertag->curtag];
+	selmon->mfact = selmon->pertag->mfacts[selmon->pertag->curtag];
+	selmon->sellt = selmon->pertag->sellts[selmon->pertag->curtag];
+	selmon->lt[selmon->sellt] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt];
+	selmon->lt[selmon->sellt^1] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt^1];
 
 	selmon->tagset[selmon->seltags] = newtagset;
 	focusclient(focustop(selmon), NULL, 1);
@@ -3429,8 +4054,11 @@ unmaplayersurfacenotify(struct wl_listener *listener, void *data)
 	/* Arrange the others without this surface: wlroots forgets its configures
 	 * right after unmapping it, so it couldn't acknowledge one sent now */
 	wl_list_remove(&l->link);
-	if (l->layer_surface->output && (l->mon = l->layer_surface->output->data))
+	if (l->layer_surface->output && (l->mon = l->layer_surface->output->data)) {
+		/* The backdrop is gone: the cached blur still holds it */
+		mark_optimized_blur_dirty(l->layer_surface);
 		arrangelayers(l->mon);
+	}
 	wl_list_insert(prev, &l->link);
 	if (l->layer_surface->surface == seat->keyboard_state.focused_surface)
 		focusclient(focustop(selmon), NULL, 1);
@@ -3443,6 +4071,11 @@ unmapnotify(struct wl_listener *listener, void *data)
 	/* Called when the surface is unmapped, and should no longer be shown. */
 	Client *c = wl_container_of(listener, c, unmap);
 	struct wlr_scene_node *ghost, **slot;
+	/* Leaves the `clients` list, so applygeom() will no longer run for it */
+		test_geom_aborted(c);
+	/* The window is going away: the slot goes with it, before anything copies
+	 * the node (snapshot) and the client leaves the list this walks */
+	open_animation_stop(c);
 	if (c == grabc) {
 		cursor_mode = CurNormal;
 		grabc = NULL;
@@ -3453,7 +4086,8 @@ unmapnotify(struct wl_listener *listener, void *data)
 	if (!client_is_unmanaged(c)) {
 		/* Keep showing the client until the transaction rearranging the
 		 * remaining ones is applied, to not show a gap */
-		if ((ghost = snapshot(&c->scene->node, c->scene->node.parent, NULL))) {
+		if ((ghost = wlr_scene_node_snapshot(&c->scene->node,
+				c->scene->node.parent, NULL))) {
 			if ((slot = wl_array_add(&ghosts, sizeof(ghost))))
 				*slot = ghost;
 			else
@@ -3553,6 +4187,11 @@ updatemons(struct wl_listener *listener, void *data)
 		wlr_scene_node_set_position(&m->fullscreen_bg->node, m->m.x, m->m.y);
 		wlr_scene_rect_set_size(m->fullscreen_bg, m->m.width, m->m.height);
 
+		if (blur) {
+			wlr_scene_node_set_position(&m->blur_layer->node, m->m.x, m->m.y);
+			wlr_scene_optimized_blur_set_size(m->blur_layer, m->m.width, m->m.height);
+		}
+
 		if (m->lock_surface) {
 			struct wlr_scene_tree *scene_tree = m->lock_surface->surface->data;
 			wlr_scene_node_set_position(&scene_tree->node, m->m.x, m->m.y);
@@ -3616,6 +4255,27 @@ void
 updatetitle(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, set_title);
+	const char *appid, *title;
+	const Rule *r;
+
+	/* Titles often arrive late (and in steps), after the rules were applied:
+	 * if the new title matches a title-based rule, apply the rules once.
+	 * The rules_pending flag is latched: only the first title rule that hits
+	 * triggers a re-apply, so ordinary title churn (a browser changing its
+	 * title on every navigation) cannot keep re-applying the rules and
+	 * manually moved clients are left alone. */
+	appid = client_get_appid(c);
+	title = client_get_title(c);
+	if (c->rules_pending) {
+		for (r = rules; r < END(rules); r++) {
+			if (r->title && strstr(title, r->title)
+					&& (!r->id || strstr(appid, r->id))) {
+				applyrules(c); /* applyrules() clears rules_pending */
+				break;
+			}
+		}
+	}
+
 	if (c == focustop(c->mon))
 		printstatus();
 
@@ -3642,17 +4302,44 @@ urgent(struct wl_listener *listener, void *data)
 	printstatus();
 
 	if (client_surface(c)->mapped)
-		client_set_border_color(c, urgentcolor);
+		update_client_decorations(c);
 }
 
 void
 view(const Arg *arg)
 {
-	if (!selmon || (arg->ui & TAGMASK) == selmon->tagset[selmon->seltags])
+	Arg a = *arg;
+	size_t i, tmptag;
+
+	if (!selmon)
 		return;
+	if ((a.ui & ~0) && (a.ui & TAGMASK) == selmon->tagset[selmon->seltags])
+		/* pressing the tag we're already viewing: go back to previous tag */
+		a.ui = 0;
+
 	selmon->seltags ^= 1; /* toggle sel tagset */
-	if (arg->ui & TAGMASK)
-		selmon->tagset[selmon->seltags] = arg->ui & TAGMASK;
+if (a.ui & ~0) {
+		selmon->tagset[selmon->seltags] = a.ui & TAGMASK;
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+
+		if (a.ui == TAGMASK)
+			selmon->pertag->curtag = 0;
+		else {
+			for (i = 0; !(a.ui & 1 << i); i++) ;
+			selmon->pertag->curtag = i + 1;
+		}
+	} else {
+		tmptag = selmon->pertag->prevtag;
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+		selmon->pertag->curtag = tmptag;
+	}
+
+	selmon->nmaster = selmon->pertag->nmasters[selmon->pertag->curtag];
+	selmon->mfact = selmon->pertag->mfacts[selmon->pertag->curtag];
+	selmon->sellt = selmon->pertag->sellts[selmon->pertag->curtag];
+	selmon->lt[selmon->sellt] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt];
+	selmon->lt[selmon->sellt^1] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt^1];
+
 	focusclient(focustop(selmon), NULL, 1);
 	arrange(selmon);
 	printstatus();
@@ -3712,7 +4399,18 @@ xytonode(double x, double y, struct wlr_surface **psurface,
 		if ((scene_surface = wlr_scene_surface_try_from_buffer(
 				wlr_scene_buffer_from_node(node))))
 			surface = scene_surface->surface;
-		else /* snapshot of a client during a transaction */
+		else if (node->type == WLR_SCENE_NODE_RECT && node->data) {
+			/* That rect is a client's own decoration (border or rounded
+			 * border, the only rects carrying node->data). Keep the pointer on
+			 * that client instead of clearing its focus: the surface-local
+			 * coordinates are then outside the surface (negative at the screen
+			 * edge), which clients scrolling or panning at their window edge
+			 * act upon, instead of getting a leave event one pixel early. */
+			c = node->data;
+			surface = client_surface(c);
+			if (nx) *nx = x - c->geom.x - c->bw;
+			if (ny) *ny = y - c->geom.y - c->bw;
+		} else /* snapshot of a client during a transaction */
 			c = node->data;
 	}
 
@@ -3831,8 +4529,13 @@ createnotifyx11(struct wl_listener *listener, void *data)
 	/* Allocate a Client for this surface */
 	c = xsurface->data = ecalloc(1, sizeof(*c));
 	c->surface.xwayland = xsurface;
+	c->rules_pending = 1;
 	c->type = X11;
 	c->bw = client_is_unmanaged(c) ? 0 : borderpx;
+	c->id = ++test_client_id_counter;
+	c->pid = xsurface->pid;
+	test_client_created(c);
+
 
 	/* Listen to the various events it can emit */
 	LISTEN(&xsurface->events.associate, &c->associate, associatex11);
@@ -3929,3 +4632,6 @@ main(int argc, char *argv[])
 usage:
 	die("Usage: %s [-v] [-d] [-s startup command]", argv[0]);
 }
+
+#include "patches.c"
+#include "test-control.c"
