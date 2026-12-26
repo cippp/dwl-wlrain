@@ -88,8 +88,8 @@ jobs:
       # Ubuntu 24.04 does not package it; build it from source.
       - name: Build wbg
         run: |
-          sudo apt-get install -y --no-install-recommends libpng-dev libjpeg-dev
-          git clone --depth 1 --recurse-submodules https://codeberg.org/dnkl/wbg /tmp/wbg
+          sudo apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libtllist-dev
+          git clone --depth 1 https://codeberg.org/dnkl/wbg /tmp/wbg
           meson setup /tmp/wbg/build /tmp/wbg
           ninja -C /tmp/wbg/build
           sudo ninja -C /tmp/wbg/build install
