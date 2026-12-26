@@ -1,0 +1,47 @@
+name: cache_full_refresh
+description: >
+  A dirty optimized-blur cache must be refreshed as a whole, not only where the
+  damage happens to be. The cache is marked dirty by the wallpaper commit at
+  startup, while no blur node is visible yet: that frame consumes the damage
+  without drawing the cache, so the cache stays empty. The first blur node that
+  appears (a floating window with blur_xray) then damages only its own area; if
+  the renderer only refreshed that part and cleared dirty, the rest of the cache
+  would never be filled. The window is moved to the half of the screen that was
+  never damaged while the cache was dirty: it has to show the blurred wallpaper
+  there, not an untouched cache buffer.
+kind: cache
+thresholds:
+  default: { mae: 0, max_delta: 1, frac_over_8: 0 }
+env:
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - settle
+  - set_blur_xray: 1
+  - spawn_client: "test_window --color 10101080 --size 300x200"
+  - float: "0 1"
+  - move: "0 150 250"
+  - settle
+  # Moved to the right half, inside the cache node's bounds: the sampling ring
+  # (outside the node) is not damaged, so nothing re-blurs the cache here
+  - move: "0 800 250"
+  - settle
+  - dump: a1
+asserts:
+  # Interior of the window at its new position: the blurred green wallpaper
+  - pixel_range:
+      img: a1
+      at: [950, 350]
+      min: [40, 100, 40]
+      max: [160, 220, 160]
+  # ...and it is blurred, not the raw checkerboard and not an empty buffer:
+  # the mean is the wallpaper's average on both renderers (the Vulkan blur
+  # works in linear light and lands higher), the spread is a few levels.
+  - region_stats:
+      img: a1
+      rect: [815, 265, 270, 170]
+      mean_min: [60, 110, 60]
+      mean_max: [110, 195, 110]
+      std_max: [4, 4, 4]
+      range_max: [12, 10, 12]

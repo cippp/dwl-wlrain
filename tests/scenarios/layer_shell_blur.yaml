@@ -1,0 +1,36 @@
+name: layer_shell_blur
+description: >
+  Translucent layer-shell notification over a checkered wallpaper: behind it
+  the blur of the wallpaper must be visible (the white check gives [255,255,255] without blur and
+  ~[192,255,192] with blur), and outside the box the wallpaper must stay smooth
+  — the blur must not leak outside the surface.
+kind: blur
+thresholds:
+  default: { mae: 1.0, max_delta: 8, frac_over_8: 0.02 }
+env:
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color ffffff80 --size 300x120 --layer-shell --anchor top-right --margin 24 --layer overlay"
+  - settle
+  - dump: toast
+asserts:
+  - pixel_range:            # the value of the blurred backdrop itself, seen
+      # through the 50% white box: 191 on both renderers, the wallpaper's green
+      # averaged in the display space. Vulkan used to average in linear light
+      # and land here at 224, one more reason for a file of its own
+      img: toast
+      at: [1100, 84]
+      min: [186, 240, 186]
+      max: [200, 255, 200]
+  - count_range:            # the box interior: the checks are melted
+      img: toast
+      rect: [976, 44, 260, 80]
+      min: [250, 250, 250]
+      max_count: 40
+  - count_range:            # control: right below the box the wallpaper is smooth
+      img: toast
+      rect: [956, 160, 300, 80]
+      min: [250, 250, 250]
+      min_count: 1000

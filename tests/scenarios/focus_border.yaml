@@ -1,0 +1,83 @@
+name: focus_border_swaps_with_focus
+description: >
+  Two floating white windows side by side. The focused window's border is
+  focuscolor (#005577, blue), the unfocused one is bordercolor (#444444, gray).
+  Moving the focus must swap the two border colors and leave both contents
+  untouched. Focus also reaches the shadow: both are blue, but the focused one
+  has the wider falloff (sigma 40 against 20), so 16 px out from the edge it is
+  still visible on the focused window and already gone on the other one.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 400 300"
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "1 1"
+  - move: "1 600 100"
+  - resize: "1 400 300"
+  - focus: "0"
+  - settle
+  - dump: focus_a
+  - focus: "1"
+  - settle
+  - dump: focus_b
+asserts:
+  - pixel_range:            # A focused: top border at the focus color
+      img: focus_a
+      at: [300, 100]
+      min: [0, 70, 100]
+      max: [15, 105, 140]
+  - pixel_range:            # B unfocused: top border at the normal color
+      img: focus_a
+      at: [800, 100]
+      min: [50, 50, 50]
+      max: [85, 85, 85]
+  - pixel_range:            # B focused: the colors swapped
+      img: focus_b
+      at: [800, 100]
+      min: [0, 70, 100]
+      max: [15, 105, 140]
+  - pixel_range:            # A unfocused
+      img: focus_b
+      at: [300, 100]
+      min: [50, 50, 50]
+      max: [85, 85, 85]
+  - pixel_range:            # A content unchanged
+      img: focus_b
+      at: [300, 250]
+      min: [200, 200, 200]
+  - pixel_range:            # B content unchanged
+      img: focus_b
+      at: [800, 250]
+      min: [200, 200, 200]
+  # --- the shadow follows the focus too ----------------------------------------
+  - pixel_range:            # 16 px left of A, A focused: the wide shadow still
+      img: focus_a          # darkens the wallpaper (green 202, blue 53)
+      at: [84, 250]
+      min: [0, 0, 30]
+      max: [20, 225, 90]
+  - pixel_range:            # 16 px left of B, B unfocused: the narrow shadow
+      img: focus_a          # has already faded (green 245, blue 10)
+      at: [584, 250]
+      max: [20, 255, 22]
+  - pixel_range:            # and after the swap the shadows swapped as well
+      img: focus_b
+      at: [84, 250]
+      max: [20, 255, 22]
+  - pixel_range:            # B focused: the wide falloff followed the focus
+      img: focus_b
+      at: [584, 250]
+      min: [0, 0, 30]
+      max: [20, 225, 90]
+  - pixel_range:            # far from both windows: the shadow does not leak
+      img: focus_b
+      at: [1200, 650]
+      min: [0, 245, 0]
+      max: [20, 255, 20]

@@ -1,0 +1,52 @@
+name: fullscreen_covers_and_restores
+description: >
+  Two tiled windows (white in master, dark in stack): fullscreen on the
+  second must cover the whole screen, and `restore` must bring back
+  exactly the previous layout, without damage remnants. It catches fullscreen
+  that does not cover (remaining borders/gaps) and incomplete damage on exit.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+# Also the parity check: the fullscreen capture is one opaque buffer over the
+# whole output, so the two renderers must agree on every pixel of it. The other
+# captures have the tiled windows' shadows in them, and a shadow is where the
+# renderers differ by construction (see the divergences doc).
+parity:
+  captures: [full]
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color ffffff"
+  - spawn_client: "test_window --color 202020"
+  - settle
+  - dump: tiled
+  - fullscreen: 1
+  - settle
+  - dump: full
+  - restore: 1
+  - settle
+  - dump: back
+asserts:
+  - pixel_range:            # master: the white window
+      img: tiled
+      at: [300, 360]
+      min: [200, 200, 200]
+  - pixel_range:            # stack: the dark window
+      img: tiled
+      at: [1000, 360]
+      max: [60, 60, 60]
+  - pixel_range:            # fullscreen: the dark window covers the master too
+      img: full
+      at: [300, 360]
+      max: [60, 60, 60]
+  - pixel_range:            # restore: the layout comes back
+      img: back
+      at: [300, 360]
+      min: [200, 200, 200]
+  - region_equals:          # and looks identical to before fullscreen
+      a: tiled
+      b: back
+      rect: [0, 0, 1280, 720]
+      max: 0

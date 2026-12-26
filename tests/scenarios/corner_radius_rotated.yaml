@@ -1,0 +1,93 @@
+name: corner_radius_rotated
+description: >
+  The corner radii must stay on the same corners of the window when the output
+  is rotated or mirrored: dwl sets them in scene coordinates, the renderer maps
+  them into the buffer that is actually drawn (and dumped). The probe is a
+  layer-shell panel stuck to the top and left edges: layer_corner_radii() rounds
+  only the corner that does not sit on the output edge, so exactly one of the
+  four corners is rounded and the other three are square. In every dump that
+  rounded corner has to be the only one that does not touch a buffer edge; a
+  mapping rotated the wrong way puts the radius on a corner that is on the
+  screen edge (a notch of rootcolor cut into it) and leaves an interior corner
+  square. This caught exactly that: scene_fx_options() applied the inverse of
+  the output transform to the radii, so 90 and 270 were off.
+  No wallpaper: wbg does not resize to a rotated output, so its surface would
+  not cover the buffer. rootcolor (0x222222) is the background. The captures
+  include the panel's shadow (`shadow_layers = 1`, `shadow_layers_color` blue,
+  sigma 20): a blue band along the two interior edges, ~140 at the edge (half
+  the shadow, where the Gaussian is at 50%) and gone by 40 px out. The
+  assertions are points on that band, so a shadow that stops fading right at
+  the edge (the historical bug) fails without a golden image.
+  The free corner is checked two-sided: blue >= 20 accepts both the panel's
+  blue shadow over rootcolor and rootcolor itself (blue == red == 34), blue
+  <= 150 excludes the square corner (the 0000ff content, blue 255). A mapping
+  that rounds another corner leaves this one square, so it fails the upper
+  bound and the would-be notch fails the three other corners' blue >= 180.
+  Because the lower bound does not require the shadow, turning `shadow_layers`
+  off changes no number here; that the shadow is drawn is shadow_falloff's
+  job.
+kind: geometry
+thresholds:
+  default: { mae: 0.2, max_delta: 2, frac_over_8: 0.005 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - spawn_client: "test_window --color 0000ff --size 400x300 --layer-shell"
+  - settle
+  - dump: upright
+  - output_transform: "90"
+  - dump: rot90
+  - output_transform: "180"
+  - dump: rot180
+  - output_transform: "270"
+  - dump: rot270
+  - output_transform: "flipped"
+  - dump: flipped
+  - output_transform: "flipped-90"
+  - dump: flipped90
+asserts:
+  # upright: the panel is at 0,0 400x300, the free corner is the bottom-right
+  - pixel_range: { img: upright, at: [2, 2], min: [0, 0, 180] }
+  - pixel_range: { img: upright, at: [397, 2], min: [0, 0, 180] }
+  - pixel_range: { img: upright, at: [2, 297], min: [0, 0, 180] }
+  - pixel_range: { img: upright, at: [397, 297], min: [0, 0, 20], max: [80, 80, 150] }
+  - pixel_range: { img: upright, at: [389, 289], min: [0, 0, 180] }
+
+  # 90: the panel is at 0,320 300x400; its top-right corner is the interior
+  # one (the other three are on the left, bottom and bottom-left screen edges)
+  - pixel_range: { img: rot90, at: [2, 322], min: [0, 0, 180] }
+  - pixel_range: { img: rot90, at: [297, 717], min: [0, 0, 180] }
+  - pixel_range: { img: rot90, at: [2, 717], min: [0, 0, 180] }
+  - pixel_range: { img: rot90, at: [297, 322], min: [0, 0, 20], max: [80, 80, 150] }
+  - pixel_range: { img: rot90, at: [289, 330], min: [0, 0, 180] }
+
+  # 180: the panel is at 880,420 400x300, upside down; the free corner is the
+  # top-left one
+  - pixel_range: { img: rot180, at: [1277, 422], min: [0, 0, 180] }
+  - pixel_range: { img: rot180, at: [1277, 717], min: [0, 0, 180] }
+  - pixel_range: { img: rot180, at: [882, 717], min: [0, 0, 180] }
+  - pixel_range: { img: rot180, at: [882, 422], min: [0, 0, 20], max: [80, 80, 150] }
+  - pixel_range: { img: rot180, at: [890, 430], min: [0, 0, 180] }
+
+  # 270: the panel is at 980,0 300x400, the free corner is the bottom-left one
+  - pixel_range: { img: rot270, at: [982, 2], min: [0, 0, 180] }
+  - pixel_range: { img: rot270, at: [1277, 2], min: [0, 0, 180] }
+  - pixel_range: { img: rot270, at: [1277, 397], min: [0, 0, 180] }
+  - pixel_range: { img: rot270, at: [982, 397], min: [0, 0, 20], max: [80, 80, 150] }
+  - pixel_range: { img: rot270, at: [990, 389], min: [0, 0, 180] }
+
+  # mirrored: the panel is at 880,0 400x300, the free corner is the bottom-left
+  - pixel_range: { img: flipped, at: [882, 2], min: [0, 0, 180] }
+  - pixel_range: { img: flipped, at: [1277, 2], min: [0, 0, 180] }
+  - pixel_range: { img: flipped, at: [1277, 297], min: [0, 0, 180] }
+  - pixel_range: { img: flipped, at: [882, 297], min: [0, 0, 20], max: [80, 80, 150] }
+  - pixel_range: { img: flipped, at: [890, 289], min: [0, 0, 180] }
+
+  # mirrored and rotated 90: the panel is at 0,0 300x400, the free corner is
+  # the bottom-right one
+  - pixel_range: { img: flipped90, at: [2, 2], min: [0, 0, 180] }
+  - pixel_range: { img: flipped90, at: [297, 2], min: [0, 0, 180] }
+  - pixel_range: { img: flipped90, at: [2, 397], min: [0, 0, 180] }
+  - pixel_range: { img: flipped90, at: [297, 397], min: [0, 0, 20], max: [80, 80, 150] }
+  - pixel_range: { img: flipped90, at: [289, 389], min: [0, 0, 180] }

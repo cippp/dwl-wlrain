@@ -1,0 +1,49 @@
+name: corner_opaque_region
+description: >
+  Client that declares its own opaque region (like Firefox: the whole buffer).
+  The rounded corners are punched out in the shader, so nothing is drawn under
+  them: if the client's opaque region stays square, the scene does not draw
+  the background there and the old pixel from the framebuffer stays visible — the corner
+  looks cut (black/white) and the border ring disappears from the arc.
+
+  It checks (1) that the BACKGROUND is visible in the punched corner (green, i.e. the scene
+  drew something there) and (2) that the border ring is present on the arc.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  # --opaque-region: the buffer stays ARGB, but the client declares the region
+  # opaque everywhere (exactly what Firefox does)
+  - spawn_client: "test_window --color 0000ff --size 400x300 --opaque-region"
+  - settle
+  - float: "0 1"
+  - move: "0 300 200"
+  - resize: "0 400 300"
+  - settle
+  - dump: opaque
+asserts:
+  # the punched corner: the background (green). Without the wlroots fix (the
+  # square opaque region), the old pixel from the framebuffer remains here.
+  # green >= 150: the background is there (the old framebuffer pixel or a
+  # square opaque region would be the blue content or the border, green 85);
+  # blue <= 90: the focused window's shadow is allowed over the corner.
+  - pixel_range:
+      img: opaque
+      at: [300, 200]
+      min: [0, 150, 0]
+      max: [80, 255, 90]
+  # the border ring on the arc (45°): focus teal
+  - pixel_range:
+      img: opaque
+      at: [304, 204]
+      min: [0, 60, 90]
+      max: [40, 120, 160]
+  # the client interior: the content (blue)
+  - pixel_range:
+      img: opaque
+      at: [320, 220]
+      min: [0, 0, 180]

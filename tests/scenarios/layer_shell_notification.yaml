@@ -1,0 +1,48 @@
+name: layer_shell_notification
+description: >
+  Notification like dunst: layer shell overlay, anchored top-right with a 24 px
+  margin, so it does not touch any screen edge. The complement of
+  layer_shell_panel: here all four corners are rounded. A square
+  corner (the regression “we only round panels stuck to the edges”) shows as
+  blue in the corner pixel, and a corner rounded too much as background too
+  close to the center.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color 0000ff --size 300x120 --layer-shell --anchor top-right --margin 24 --layer overlay"
+  - settle
+  - dump: toast
+asserts:
+  - pixel_range:            # the notification interior (the box is at 956,24 300x120)
+      img: toast
+      at: [1100, 80]
+      min: [0, 0, 180]
+  - pixel_range:            # top-left corner, rounded
+      img: toast
+      at: [957, 25]
+      min: [0, 150, 0]
+      max: [80, 255, 90]
+  - pixel_range:            # top-right corner, rounded
+      img: toast
+      at: [1255, 25]
+      min: [0, 150, 0]
+      max: [80, 255, 90]
+  - pixel_range:            # bottom-left corner, rounded
+      img: toast
+      at: [957, 142]
+      min: [0, 150, 0]
+      max: [80, 255, 90]
+  - pixel_range:            # bottom-right corner, rounded
+      img: toast
+      at: [1255, 142]
+      min: [0, 150, 0]
+      max: [80, 255, 90]
+  - pixel_range:            # 12 px from the corner the panel is already full (the radius is 12)
+      img: toast
+      at: [1100, 38]
+      min: [0, 0, 180]

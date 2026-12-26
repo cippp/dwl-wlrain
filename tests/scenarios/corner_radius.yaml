@@ -1,0 +1,59 @@
+name: corner_radius_cuts_the_corner
+description: >
+  White, opaque, floating window on a solid green background: the rounded corner
+  must let the background (green, possibly under the shadow) show, not
+  the window content. It catches straight corners (radius not applied to the border)
+  and the “black corners” (wrong alpha mask) — in both cases the pixel in
+  the corner would have channels close to uniform white/black, here it has red ~0.
+  The decisive point is exactly the box corner (100,100): with a radius, the corner is
+  cut and the background is visible there (green, possibly with shadow: blue ~10);
+  without a radius, the corner is covered by the square border (focuscolor #005577, i.e.
+  blue 119) or, with border 0, by the white content. That is why the assertion
+  limits the blue channel to 90.
+  Note: the content is rounded with the same radius as the border (one border
+  width further out), so a point like (102,102) is cut in both configurations —
+  it is not a discriminator.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+# Also the parity check between the renderers: the whole capture, with nothing
+# set aside. The shadow around the window used to be excluded here because
+# Vulkan composited it in linear light (the same 25% alpha at blue 64 on GLES2
+# and 136 there); it composites in the display space now, so the ring and the
+# arcs have to agree pixel for pixel too.
+parity:
+  captures: [corner]
+env:
+  # One file for both renderers: the numbers are the same on each, and
+  # `parity` follows from that — the Vulkan renderer draws the border, the
+  # content and the shadow of a rounded window exactly as GLES2 does.
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 400 300"
+  - settle
+  - dump: corner
+asserts:
+  # The limits are two-sided on purpose: green >= 150 and red <= 50 rule out
+  # the square border (focuscolor 0,85,119: green 85) and the white content;
+  # blue <= 90 leaves room for the focused window's blue shadow, which covers
+  # the corner at ~25% (64 here) since the shadow is kept at full strength up
+  # to the window edge (wlroots "shadow: keep the shadow at full strength up
+  # to the window edge"); 90 is still well below the border's 119.
+  - pixel_range:            # the cut corner: green background / shadow, not the square border
+      img: corner
+      at: [100, 100]
+      min: [0, 150, 0]
+      max: [50, 255, 90]
+  - pixel_range:            # inside the radius: the white content
+      img: corner
+      at: [110, 110]
+      min: [200, 200, 200]
+  - pixel_range:            # the window center, control
+      img: corner
+      at: [300, 250]
+      min: [200, 200, 200]

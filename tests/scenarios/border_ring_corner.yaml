@@ -1,0 +1,37 @@
+name: border_ring_corner
+description: >
+  The border ring (1 px) must have the same width in the corners too.
+  The hole cut from the rounded border had the outer radius, so the arcs
+  were shifted by the border width: the ring disappeared in the corners and
+  the client content (square) appeared in its place — the corners looked
+  cut, and the border was not drawn over the rounded corners.
+  The capture is compared with the baseline (generated with the fix), so that any
+  regression of the ring fails.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "0 1"
+  - move: "0 100 100"
+  - settle
+  - dump: corner
+asserts:
+  - pixel_range:            # the outermost corner: background, not content
+      img: corner
+      at: [100, 100]
+      max: [60, 255, 90]
+  - pixel_range:            # the border ring, in the corner: with the hole shifted
+      # it would be mixed with the client content (lighter, more blue)
+      img: corner
+      at: [104, 104]
+      min: [0, 125, 0]
+      max: [255, 160, 135]
+  - pixel_range:            # the corner interior: the client content
+      img: corner
+      at: [150, 150]
+      min: [200, 200, 200]

@@ -1,0 +1,47 @@
+name: blur_resamples_on_wallpaper_change
+description: >
+  The blur behind a translucent window must re-sample the new
+  background, not keep the old blur. The check is done on the window
+  interior, where only the blur is visible: if it is stale, the region does not change.
+kind: blur
+thresholds:
+  default: { mae: 0, max_delta: 0, frac_over_8: 0 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 10101080"
+  - settle
+  - dump: before
+  - set_wallpaper: checker_blue_16.png
+  - settle
+  - dump: after
+asserts:
+  - region_differs:                 # the blur in the window has re-sampled the new background
+      a: before
+      b: after
+      rect: [200, 200, 880, 320]
+      min: 10.0
+  # Properties of the blur, not a golden image: the mean says which wallpaper
+  # it samples, the spread says it is blurred (a stale or missing blur keeps
+  # the 16 px checkerboard, and one Kawase pass instead of three leaves a
+  # visible wave). The bands hold for both renderers' values — running this
+  # file with `renderer: vulkan` passes too — and what differs between them is
+  # the compositing, not the blur: both chains blur in the display space, while
+  # the translucent window (10101080) over the result is blended in linear
+  # light on Vulkan. See docs/design-decisions/renderer-divergences.md.
+  - region_stats:                   # green wallpaper: blurred, so smooth
+      img: before
+      rect: [200, 200, 880, 320]
+      mean_min: [60, 115, 60]
+      mean_max: [110, 195, 110]
+      std_max: [4, 4, 4]
+      range_max: [12, 8, 12]
+  - region_stats:                   # blue wallpaper: same, now blue dominates
+      img: after
+      rect: [200, 200, 880, 320]
+      mean_min: [60, 95, 115]
+      mean_max: [110, 165, 200]
+      std_max: [4, 4, 4]
+      range_max: [12, 12, 8]

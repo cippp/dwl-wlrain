@@ -1,0 +1,70 @@
+name: vk_fx_resize
+description: >
+  The effects of a Vulkan output are per size: they live in an addon on the
+  output and are rebuilt when the size changes (`fx_try_get()` destroys the old
+  images, framebuffers, render passes and pipelines, then builds new ones). That
+  destruction happens in the middle of a session, with the commands of the last
+  frames possibly still pending — the lifetime `vkDeviceWaitIdle()` in
+  `fx_destroy()` covers, and the one the validation layer reports as "destroyed
+  while in use" without it. The scenario renders a rounded window before and
+  after the resize: a rebuild that fails leaves the frame without the cut corner
+  (or empty), and it ends with a frame in flight, so the teardown of the effects
+  happens under the same lifetime — under `--validate` the log has to stay free
+  of destroyed-object VUIDs. Skips itself when the renderer is not available.
+  No wallpaper: `wbg` does not follow a resized output and would paint black
+  bands into the capture. `rootcolor` (0x222222) is the background.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: vulkan
+  output: "1280x720"
+steps:
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 400 300"
+  - settle
+  - dump: big
+  # The renderer frees the effects of the 1280x720 output and builds the 800x600
+  # ones on the next frame
+  - output_size: "800x600"
+  - settle
+  - dump: small
+  # Quit with a frame in flight, so the teardown of the 800x600 effects happens
+  # with commands that may still refer to them (the same lifetime as the
+  # resize). Under `--validate` this is where the destruction is checked.
+  - damage_full
+asserts:
+  # The corner of the window box (100,100) after the rebuild: cut, so neither
+  # the white content nor the square border (focuscolor 0,85,119) is there
+  - pixel_range:
+      img: small
+      at: [100, 100]
+      min: [0, 0, 0]
+      max: [120, 120, 180]
+  - pixel_range:            # inside the radius: the white content
+      img: small
+      at: [110, 110]
+      min: [200, 200, 200]
+  - pixel_range:            # the window center, control
+      img: small
+      at: [300, 250]
+      min: [200, 200, 200]
+  - pixel_range:            # far from the window: rootcolor, nothing drawn twice
+      img: small
+      at: [700, 500]
+      min: [20, 20, 20]
+      max: [60, 60, 60]
+  # The rest of the 800x600 buffer was rebuilt too: a frame built against the
+  # old size (or an empty one) leaves black bands at the corners. This is what
+  # the golden image used to catch.
+  - pixel_range: { img: small, at: [20, 20], min: [20, 20, 20], max: [60, 60, 60] }
+  - pixel_range: { img: small, at: [780, 20], min: [20, 20, 20], max: [60, 60, 60] }
+  - pixel_range: { img: small, at: [20, 580], min: [20, 20, 20], max: [60, 60, 60] }
+  - pixel_range: { img: small, at: [780, 580], min: [20, 20, 20], max: [60, 60, 60] }
+  - region_stats:           # the window's interior is one flat colour
+      img: small
+      rect: [160, 160, 280, 180]
+      mean_min: [240, 240, 240]
+      std_max: [2, 2, 2]

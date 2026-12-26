@@ -1,0 +1,36 @@
+name: damage_after_surface_change
+description: >
+  When the client changes its buffer (SIGUSR1 → test_window commits another
+  color), the next frame must show the new content, and the damage
+  must stay inside the window: nothing outside it is allowed
+  to change. It catches both “damage too small” (windows that do not
+  refresh), and “damage too large” (blur/shadow recomputed over
+  the whole screen).
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 10101080 --toggle c0303080"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 400 300"
+  - settle
+  - dump: before
+  - signal: "0 USR1"          # the client commits a buffer of another color
+  - settle
+  - dump: after
+asserts:
+  - region_differs:
+      a: before
+      b: after
+      rect: [150, 150, 300, 200]
+      min: 20.0
+  - region_equals:            # the damage must not leak outside the window
+      a: before
+      b: after
+      rect: [700, 450, 500, 200]
+      max: 0

@@ -1,0 +1,23 @@
+name: vk_blur_no_blend
+description: >
+  Pe Vulkan blur-ul rulează pe trebele două-pas, deci blend image există și
+  efectul nu este sărit: blur_no_blend trebuie să rămâne 0. Dacă pasul ar fi
+  single-pass (fără blend image), blur-ul s-ar sări și contorul ar crește.
+kind: blur
+thresholds:
+  default: { mae: 1.0, max_delta: 8, frac_over_8: 0.02 }
+env:
+  renderer: vulkan
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 0000ff80 --size 300x120 --layer-shell --anchor top-right --margin 24 --layer overlay"
+  - settle
+  - dump: toast
+  - check_stat: {blur_no_blend: 0}
+asserts:
+  - count_range:
+      img: toast
+      rect: [976, 44, 260, 80]
+      min: [250, 250, 250]
+      max_count: 40

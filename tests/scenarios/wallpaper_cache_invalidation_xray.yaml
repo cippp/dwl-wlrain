@@ -1,0 +1,52 @@
+name: wallpaper_cache_invalidation_xray
+description: >
+  The optimized blur cache must be populated and invalidated when the backdrop
+  changes. Uses `blur_xray = 1` so the floating translucent window samples the
+  cached backdrop instead of re-blurring every frame. The checked region is
+  inside the window: the wallpaper disappears anyway, so a whole-screen
+  comparison would pass even with the cache broken.
+kind: cache
+thresholds:
+  default: { mae: 0, max_delta: 1, frac_over_8: 0 }
+env:
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - set_blur_xray: 1
+  - spawn_client: "test_window --color 10101080 --size 400x300"
+  - float: "0 1"
+  - move: "0 400 300"
+  - settle
+  - dump: a1
+  # the wallpaper disappears, without being replaced: the blur must show
+  # the new background (rootcolor), not the previous green
+  - kill_wallpaper
+  - settle
+  - dump: a2
+  # and vice versa: restoring the same wallpaper must bring back exactly
+  # the initial image (not a mixture of caches)
+  - set_wallpaper: checker_green_16.png
+  - settle
+  - dump: a3
+asserts:
+  - region_differs:
+      a: a1
+      b: a2
+      rect: [450, 350, 300, 200]
+      min: 10.0
+  - region_equals:
+      a: a1
+      b: a3
+      rect: [450, 350, 300, 200]
+      max: 1
+  # What the window shows while the cache is live: the blurred wallpaper. The
+  # spread is what separates a blur from the raw checkerboard and from an empty
+  # cache; the mean bands hold for both renderers.
+  - region_stats:
+      img: a1
+      rect: [450, 350, 300, 200]
+      mean_min: [60, 110, 60]
+      mean_max: [110, 195, 110]
+      std_max: [4, 4, 4]
+      range_max: [12, 10, 12]

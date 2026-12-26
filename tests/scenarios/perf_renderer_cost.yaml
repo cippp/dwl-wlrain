@@ -1,0 +1,29 @@
+name: perf_renderer_cost
+description: >-
+  What the same scene costs per frame, to compare the renderers on one machine:
+  a 900x600 tiled translucent window, a 500x300 floating one and a layer-shell
+  panel, over the wallpaper, at 1920x1080 (blur, rounded corners and a shadow
+  are all on). `content` damages a block inside the tiled window (a client
+  redrawing), `ring` a strip in the window's sampling ring (a partial re-blur),
+  `full` the whole output (every chain and the cached backdrop again).
+  The Vulkan twin is `perf_renderer_cost_vk`: same scene, same workloads.
+  Measured with `bench` (not `run`) and `--mode nested`, so the numbers are a
+  real GPU's render times; on the software devices they only compare the
+  software paths.
+kind: perf
+env:
+  renderer: gles2
+  output: "1920x1080"
+  software: false
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 10101080 --size 900x600"
+  - spawn_client: "test_window --color 20202090 --size 500x300"
+  - float: "1 1"
+  - move: "1 1100 600"
+  - resize: "1 500 300"
+  - spawn_client: "test_window --color ffffff80 --size 700x200 --layer-shell --anchor bottom --margin 24 --layer overlay"
+  - settle
+  - perf: { name: content, warmup: 40, frames: 120, rect: [300, 200, 400, 300] }
+  - perf: { name: ring, warmup: 40, frames: 120, rect: [820, 300, 80, 160] }
+  - perf: { name: full, warmup: 40, frames: 120, rect: [0, 0, 1920, 1080] }

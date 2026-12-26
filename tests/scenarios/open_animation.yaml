@@ -1,0 +1,85 @@
+name: open_animation
+description: >-
+  A window's open animation, on a clock the scenario pins. The same window is
+  captured twice: once mapped with the animation off, which is also what the
+  window looks like when it has finished fading in, and once with a 200 ms fade
+  from black, at three points of the clock.
+
+  The clock is what makes this testable. With the real one, "half way through"
+  would depend on how long the commands before the capture took, and the bands
+  would have to be wide enough to pass an animation that never moves. Pinned at
+  0, at half and at the end, the three captures are three known frames:
+  the window is black at 0, every channel is strictly between the two ends at
+  half, and the frame at the end equals the one without an animation — which is
+  also the assertion that the slot was taken off, since a program that returned
+  the frame unchanged at progress 1 would pass it while leaving the animation
+  running. `check_stat animations: 0` is the second witness of that.
+
+  The window is killed and mapped again instead of animated in place: the
+  animation starts when the window appears, so the capture without one has to
+  come from another mapping of the same window.
+
+  GLES2 only: on Vulkan there is no animation pass, and the compositor refuses
+  to start one (the `animation` command still sets the length, the slot is never
+  drawn), so this scenario pins `env.renderer`.
+kind: geometry
+# Byte for byte, not nearly: the frame at the end of the animation has to be the
+# window it is without one, and that is the whole point of the assertion.
+thresholds:
+  default: { mae: 0.0, max_delta: 0, frac_over_8: 0.0 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  # 1. The window without an animation: what the last frame must be.
+  - animation: 0
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 400 300"
+  - settle
+  - dump: plain
+  - kill_client: 0
+  # 2. The same window, fading in from black.
+  - animation: 200
+  - animation_clock: 0
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "1 1"
+  - move: "1 100 100"
+  - resize: "1 400 300"
+  - settle
+  - dump: start
+  - animation_clock: 100
+  - settle
+  - dump: half
+  - animation_clock: 200
+  - settle
+  - dump: end
+  - check_stat: { animations: 0 }
+asserts:
+  # The window at progress 0: black. The fade multiplies the frame by the
+  # progress, so this is the darkest it can be, not necessarily exactly 0.
+  - pixel_range:
+      img: start
+      at: [300, 250]
+      min: [0, 0, 0]
+      max: [16, 16, 16]
+  # Half way: a white interior at 255 becomes ~128, and neither end of the band
+  # is reachable by an animation stuck at 0 or at 1.
+  - pixel_range:
+      img: half
+      at: [300, 250]
+      min: [100, 100, 100]
+      max: [160, 160, 160]
+  # The wallpaper far from the window is the same picture in both: the effect
+  # covers the window, not the output.
+  - region_equals:
+      a: start
+      b: plain
+      rect: [0, 560, 1280, 160]
+  # Half way is neither end.
+  - differs: [half, start]
+  - differs: [half, end]
+  # And the end of the animation is the window with no animation at all.
+  - equals: [end, plain]

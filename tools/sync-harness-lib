@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Copies the fx-test harness library into tests/lib, or checks that it is current.
+
+dwl runs scenarios on the same library as fx-test (the control channel client,
+the compositor plumbing, the pixel checks). It is a **copy** and not an import:
+dwl's CI checks out dwl and the wlroots fork, and nothing else, so a build of
+dwl has to stand on its own. The rule is one-way — a change is made in fx-test,
+then
+
+    tools/sync-harness-lib
+
+copies it here, and the copy is what dwl runs. `--check` says whether the copy is
+still that: tests/test_harness_pure.py runs it, so a library file edited in this
+tree by hand fails there instead of drifting quietly.
+
+    tools/sync-harness-lib            copy, and say what changed
+    tools/sync-harness-lib --check    exit 0 identical, 1 different, 2 no source
+    tools/sync-harness-lib --files    the pairs it copies, `source destination`
+                                      per line, so a test can build a library
+                                      tree without knowing the list twice
+    tools/sync-harness-lib --from DIR read the library from DIR (default: a
+                                      sibling checkout, ../fx-test, or FX_TEST)
+
+Exit 2 is "there is no fx-test checkout here", which is what CI looks like: the
+check is skipped there, not failed.
+"""
+
+import os
+import shutil
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJ = os.path.dirname(HERE)
+
+# source, in the fx-test tree  ->  destination, in this tree
+FILES = [
+    ("test/fxscenario.py", "tests/lib/fxscenario.py"),
+    # The control channel's transport, the half dwl links: the compositor's
+    # side. framing.h is the piece both ends compile; the client's half
+    # (control_client.c) is not used here, because dwl's test_window is driven
+    # by signals and not by the channel.
+    ("lib/control/control.c", "tests/lib/control/control.c"),
+    ("lib/control/control.h", "tests/lib/control/control.h"),
+    ("lib/control/framing.h", "tests/lib/control/framing.h"),
+]
+
+
+def source_tree(argv):
+    """The fx-test checkout to read: --from, then FX_TEST, then ../fx-test."""
+    for i, arg in enumerate(argv):
+        if arg == "--from" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--from="):
+            return arg.split("=", 1)[1]
+    env = os.environ.get("FX_TEST")
+    if env:
+        return env
+    return os.path.join(os.path.dirname(PROJ), "fx-test")
+
+
+def main(argv):
+    if "--files" in argv:
+        for src, dst in FILES:
+            print("%s %s" % (src, dst))
+        return 0
+
+    check = "--check" in argv
+    root = source_tree(argv)
+
+    missing = [src for src, _ in FILES
+               if not os.path.isfile(os.path.join(root, src))]
+    if missing:
+        if check:
+            print("sync-harness-lib: no library at %s (%s)"
+                  % (root, ", ".join(missing)))
+            return 2
+        print("sync-harness-lib: no library at %s" % root, file=sys.stderr)
+        print("  point --from (or FX_TEST) at a fx-test checkout", file=sys.stderr)
+        return 2
+
+    different = []
+    for src, dst in FILES:
+        source = os.path.join(root, src)
+        target = os.path.join(PROJ, dst)
+        same = (os.path.isfile(target) and
+                open(source, "rb").read() == open(target, "rb").read())
+
+        if check:
+            if not same:
+                different.append(dst)
+            continue
+
+        if same:
+            print("unchanged: %s" % dst)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(source, target)
+        print("copied:    %s <- %s" % (dst, os.path.join(root, src)))
+
+    if check and different:
+        print("sync-harness-lib: the vendored library is not the one in %s:"
+              % root)
+        for dst in different:
+            print("  %s" % dst)
+        print("  run tools/sync-harness-lib to copy it again")
+        return 1
+
+    if check:
+        print("sync-harness-lib: the vendored library is current")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,41 @@
+name: popup_blur
+description: >
+  Translucent menu (xdg popup under the parent, over the wallpaper) on a checkered wallpaper:
+  behind it the wallpaper blur must be visible, not the checks. The white check
+  gives exactly [255,255,255] if the blur is missing and ~[192,255,192] if it exists,
+  so the white pixels inside the menu are counted. Then the wallpaper changes:
+  the blur must be re-sampled, not kept from the previous capture.
+kind: blur
+thresholds:
+  default: { mae: 1.0, max_delta: 8, frac_over_8: 0.02 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 0000ff --size 300x200 --popup --popup-outside --toggle ffffff80"
+  - settle
+  - float: "0 1"
+  - move: "0 300 200"
+  - resize: "0 300 200"
+  - settle
+  - dump: green
+  - set_wallpaper: checker_blue_16.png
+  - settle
+  - dump: blue
+asserts:
+  - count_range:            # the menu interior (without the blur corners)
+      img: green
+      rect: [320, 420, 260, 160]
+      min: [250, 250, 250]
+      max_count: 40
+  - count_range:            # control: below the menu the checks are still smooth
+      img: green
+      rect: [50, 620, 260, 80]
+      min: [250, 250, 250]
+      min_count: 1000
+  - region_differs:         # the blur has re-sampled the new wallpaper
+      a: green
+      b: blue
+      rect: [320, 420, 260, 160]
+      min: 10.0

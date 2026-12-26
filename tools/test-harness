@@ -1,0 +1,2004 @@
+#!/usr/bin/env python3
+"""
+test-harness — automated testing harness for compositing effects.
+
+Runs declarative scenarios (YAML) against the real compositor (dwl), with a
+control channel over a socket, and checks properties of the captures: pixels,
+counts, region statistics, and the relation between two captures. No golden
+image by default; `equals_baseline` remains for a scenario that needs one.
+
+    ./test-harness run [--mode correctness] [--validate] [scenario.yaml ...]
+    ./test-harness parity [scenario.yaml ...]   (gles2 vs vulkan, same scenario)
+    ./test-harness noise-floor --scenario <x> [--runs 20]
+    ./test-harness update-baseline <scenario.yaml ...>
+    ./test-harness list
+    ./test-harness gen-assets
+    ./test-harness record --name <x>   (actions on stdin; see cmd_record)
+
+Design (see TEST.md):
+  - determinism: software renderer (llvmpipe), fixed output, scale 1
+  - settle = wait for a confirmed frame commit, NOT sleep
+  - metrics: MAE / max_delta / frac_over_8 (fraction of pixels off by >8),
+    on regions of interest
+  - baselines (opt-in) are updated only explicitly, with --update-baseline
+  - each failure produces a diff image in tests/failures/
+"""
+import argparse
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import yaml
+import numpy as np
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJ = os.path.dirname(HERE)          # repo-ul dwl
+TESTS = os.path.join(PROJ, "tests")
+SCENARIOS = os.path.join(TESTS, "scenarios")
+ASSETS = os.path.join(TESTS, "assets")
+BASELINE = os.path.join(TESTS, "baseline")
+FAILURES = os.path.join(TESTS, "failures")
+PERF_HISTORY = os.path.join(TESTS, "perf", "history")
+DWL_BIN = os.path.join(PROJ, "dwl")
+# The suite always runs against a reference config, never against the one in use:
+# the assertions encode its values (see the header of the file itself).
+# DWL_CONFIG_DIR points the build and the `requires:` checks at another
+# directory with a config.h; tools/mutation-check.sh uses it to run a mutated
+# copy without touching configs/test or configs/user.
+CONFIG_DIR = os.environ.get("DWL_CONFIG_DIR") or os.path.join(PROJ, "configs", "test")
+CONFIG_NAME = os.path.basename(os.path.normpath(CONFIG_DIR))
+
+
+def resolve_command_path(cmdline):
+    """Resolve the executable of a `spawn_client` line against the project.
+
+    A scenario that names `/home/<someone>/.../tools/foo.sh` keeps working in
+    that one tree and, in a copy or a worktree, silently runs the binary of the
+    original — a test exercising code from outside the sandbox. A path with a
+    slash that is relative is resolved here, against the repo, so the scenario
+    says `tools/foo.sh` and follows the checkout it lives in. Anything else
+    (a bare name, an absolute path, a path that does not exist) is passed
+    through untouched: it is then a shell command, and its failure belongs to
+    the client.
+    """
+    first, sep, rest = cmdline.partition(" ")
+    if "/" not in first or os.path.isabs(first):
+        return cmdline
+    candidate = os.path.join(PROJ, first)
+    if not os.path.exists(candidate):
+        return cmdline
+    return candidate + (sep + rest if sep else "")
+TEST_CONFIG = os.path.join(CONFIG_DIR, "config.h")
+SOCK = "/tmp/dwl-test-control.sock"
+# compositor log from the current run (in tests/failures/, not in /tmp)
+DWL_LOG = os.path.join(FAILURES, "dwl.log")
+# output size for correctness mode; checked at the first
+# capture, so an output of a different size is not mistaken for a "different baseline"
+DEFAULT_SIZE = (1280, 720)
+# How long we wait for a spawned client to appear. Firefox Nightly needs
+# ~15s (profile + JIT + shader compilation), so the limit is generous.
+CLIENT_WAIT_TIMEOUT = 40.0
+
+# thresholds: from the noise measurement (see TEST.md 5.2), not from intuition
+THRESHOLDS = {
+    "default":  {"mae": 0.5, "max_delta": 4, "frac_over_8": 0.01},
+    "blur":     {"mae": 1.0, "max_delta": 8, "frac_over_8": 0.02},
+    "shadow":   {"mae": 0.8, "max_delta": 6, "frac_over_8": 0.01},
+    "geometry": {"mae": 0.2, "max_delta": 2, "frac_over_8": 0.005},
+    "cache":    {"mae": 0.5, "max_delta": 4, "frac_over_8": 0.01},
+}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+_BUILT = False
+
+
+def build():
+    """Build dwl with the config the run is checking (CONFIG_DIR).
+
+    `make` only recompiles when something changed, so this costs one make per
+    invocation. Doing it here — instead of asking the caller to remember
+    `make CONFIG=test` — is what keeps a run from silently measuring a binary
+    built with a different config, and it never writes to the config in use.
+    """
+    global _BUILT
+    if _BUILT:
+        return
+    cmd = ["make", "-s", "CONFIG=%s" % CONFIG_NAME, "CONFIG_DIR=%s" % CONFIG_DIR]
+    r = subprocess.run(cmd, cwd=PROJ, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("`%s` failed:\n%s%s" % (" ".join(cmd), r.stdout, r.stderr))
+    _BUILT = True
+
+
+# The control channel is the library's: the framing is one implementation for
+# both harnesses (`tests/lib/fxscenario.py`, vendored from fx-test by
+# tools/sync-harness-lib, with a drift check in tests/test_harness_pure.py).
+sys.path.insert(0, os.path.join(TESTS, "lib"))
+from fxscenario import Channel, ScenarioError  # noqa: E402
+
+
+class Control(Channel):
+    """Client of the compositor's control channel.
+
+    dwl answers a command in one line, `OK <command> <values>`, so the harness
+    reads the whole reply line and parses the values out of it itself; the
+    library's `command()` is for a compositor that answers in parts.
+    """
+
+    def __init__(self, path=SOCK, timeout=10.0):
+        super().__init__(path=path, timeout=timeout)
+
+    def cmd(self, line, timeout=None):
+        """Send a command and wait for the ACK. `timeout` per command,
+        for those that wait for a slow event (spawn_client with Firefox:
+        the real process may start long after the child from `sh -c`)."""
+        return self.line(line, timeout=timeout)
+
+
+class Compositor:
+    """Start dwl with a fixed environment and wait for the control channel.
+
+    The default mode is *nested* (wayland backend): in headless, xdg-shell
+    clients are not rendered (the layer stack is visible, xdg is not), so blur
+    tests would have nothing to measure. Nested uses the ambient session
+    (WAYLAND_DISPLAY).
+    """
+
+    def __init__(self, renderer="gles2", software=True, width=1280, height=720,
+                 env_extra=None, mode="headless"):
+        self.proc = None
+        self.renderer = renderer
+        self.software = software
+        self.width = width
+        self.height = height
+        self.env_extra = env_extra or {}
+        self.mode = mode
+        self.sock_before = set()
+        # filled in by start(), from the compositor's own control channel
+        self.renderer_info = "unknown"
+
+    def env(self):
+        env = dict(os.environ)
+        env["DWL_TEST_CONTROL"] = "1"
+        env["WLR_RENDERER"] = self.renderer
+        # scenario variables are config, not environment: do not pass them
+        # as such ("renderer=…" / "output=…" mean nothing to wlroots)
+        extra = dict(self.env_extra)
+        for key in ("renderer", "renderers", "output", "software", "mode"):
+            extra.pop(key, None)
+        if self.mode == "nested":
+            env["WLR_BACKENDS"] = "wayland"
+        else:
+            env["WLR_BACKENDS"] = "headless"
+            env["WLR_HEADLESS_OUTPUTS"] = "1"
+            # headless does not need the host session
+            env.pop("WAYLAND_DISPLAY", None)
+            env.pop("DISPLAY", None)
+        if self.software:
+            # software GL (Mesa llvmpipe) — blur is GL, pixman does not execute
+            # shaders. We do NOT use WLR_RENDERER_FORCE_SOFTWARE here: a machine
+            # with a DRM node should keep GBM and its real format set. A runner
+            # without /dev/dri sets it in the workflow, where wlroots takes its
+            # drm_fd < 0 path (a software EGL device and the udmabuf allocator)
+            # and dwl guards the dmabuf/syncobj interfaces on the fd.
+            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        else:
+            # Without LIBGL_ALWAYS_SOFTWARE, EGL works, so Firefox
+            # (which needs EGL) actually draws. With software GL,
+            # eglQueryDevicesEXT fails with EGL_BAD_ALLOC and Firefox's window
+            # stays empty — so scenarios with Firefox require
+            # `software: false`.
+            env.pop("LIBGL_ALWAYS_SOFTWARE", None)
+        env["XDG_RUNTIME_DIR"] = env.get("XDG_RUNTIME_DIR", "/run/user/1000")
+        # Simple XKB layout: the full keymap (all layouts) is ~30 KB,
+        # over libwayland's 4096 limit -> any client that receives focus
+        # is disconnected immediately. It works on the real session, but not
+        # in the test environment (headless/nested).
+        env.setdefault("XKB_DEFAULT_LAYOUT", "us")
+        env.setdefault("XKB_DEFAULT_VARIANT", "")
+        env.update(extra)
+        return env
+
+    def start(self, timeout=25.0):
+        if os.path.exists(SOCK):
+            os.unlink(SOCK)
+        # sockets from before startup, so we can identify ours
+        run_dir = os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")
+        before = set()
+        for f in os.listdir(run_dir):
+            if f.startswith("wayland-"):
+                before.add(f)
+        self.sock_before = before
+
+        os.makedirs(FAILURES, exist_ok=True)
+        self.log = open(DWL_LOG, "wb")
+        self.proc = subprocess.Popen(
+            [DWL_BIN], env=self.env(), stdout=self.log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if os.path.exists(SOCK):
+                try:
+                    self.control = Control()
+                    break
+                except OSError:
+                    pass
+            if self.proc.poll() is not None:
+                raise RuntimeError("dwl died at startup (see harness-dwl.log)")
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("dwl did not open the control channel")
+        # our compositor's Wayland socket: spawned clients (especially
+        # Firefox) must connect to it, not to the ambient session.
+        # Without this, Firefox starts but never reaches the compositor (0 clients).
+        self.wayland_socket = self.find_wayland_socket(run_dir, before)
+        if self.wayland_socket:
+            self.control.cmd("set_env WAYLAND_DISPLAY=%s" % self.wayland_socket)
+            self.control.cmd("set_env GDK_BACKEND=wayland")
+            self.control.cmd("set_env MOZ_ENABLE_WAYLAND=1")
+        # the device the renderer got, queried once while the compositor is
+        # alive: it is what labels the baselines and the perf history
+        self.renderer_info = self.query_renderer()
+        return
+
+    def query_renderer(self):
+        """Ask the compositor which DRM device it renders on.
+
+        `renderer` replies with the node, its driver and the PCI slot; the
+        renderer may have no DRM device at all (llvmpipe), in which case the
+        command fails and the log fallback in renderer_info() is used.
+        """
+        try:
+            reply = self.control.cmd("renderer")
+        except (OSError, RuntimeError):
+            return "unknown"
+        return parse_renderer_reply(reply) or "unknown"
+
+    def find_wayland_socket(self, run_dir, before):
+        """The Wayland socket created by our compositor (the new one, appearing after
+        startup). Sorting is numeric: lexicographically, "wayland-10" would come
+        before "wayland-2", so we would pick the wrong socket."""
+        def num(name):
+            m = re.match(r"wayland-(\d+)$", name)
+            return int(m.group(1)) if m else -1
+
+        for _ in range(100):
+            try:
+                now = set(f for f in os.listdir(run_dir) if f.startswith("wayland-"))
+            except OSError:
+                now = set()
+            # ignore the .lock files
+            new = set(f for f in now - before if not f.endswith(".lock"))
+            if new:
+                return sorted(new, key=num)[0]
+            time.sleep(0.05)
+        return None
+
+    def stop(self):
+        if self.control:
+            try:
+                self.control.cmd("quit")
+            except OSError:
+                pass
+            self.control.close()
+        # Give the compositor the time to run its own teardown before falling
+        # back to signals: `quit` returns from the event loop, and cleanup() —
+        # which destroys the outputs and their effects — runs after it. With a
+        # signal first, the teardown never ran, so nothing that only happens
+        # there (vkDeviceWaitIdle before destroying the fx objects, the
+        # validation messages it silences) was ever exercised.
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                    except OSError:
+                        pass
+        if self.log:
+            self.log.close()
+
+
+def load_image(path):
+    im = Image.open(path).convert("RGB")
+    return np.asarray(im, dtype=np.int16)
+
+
+def region_stats(img, rect):
+    """Per-channel mean, standard deviation, minimum and maximum of a region.
+
+    The point is to assert what a region looks like without committing the
+    pixels: a blurred backdrop has a mean near the average of what it sampled
+    and a small spread, so it can be told apart from a stale, empty or
+    unblurred one by numbers that do not change when an unrelated effect
+    (`shadow_layers`, another window's blur) does. `rect` is (x, y, w, h).
+    """
+    x0, y0, w, h = [int(v) for v in rect]
+    reg = img[y0:y0 + h, x0:x0 + w].astype(np.float64)
+    if reg.size == 0:
+        return None
+    return {
+        "mean": [float(v) for v in reg.mean(axis=(0, 1))],
+        "std": [float(v) for v in reg.std(axis=(0, 1))],
+        "min": [float(v) for v in reg.min(axis=(0, 1))],
+        "max": [float(v) for v in reg.max(axis=(0, 1))],
+    }
+
+
+def metrics(a, b, rect=None):
+    """MAE, max_delta, fraction of pixels off by more than 8 — on a region.
+
+    `frac_over_8` is a fraction (0..1), like the thresholds: it used to be a
+    percentage while nobody compared it, so the unit never had to be decided.
+    """
+    if a.shape != b.shape:
+        return None
+    if rect:
+        x0, y0, x1, y1 = rect
+        a = a[y0:y1, x0:x1]
+        b = b[y0:y1, x0:x1]
+    d = np.abs(a.astype(np.int32) - b.astype(np.int32))
+    mae = float(d.mean())
+    max_delta = int(d.max())
+    frac_over_8 = float((d.max(axis=2) > 8).mean())
+    return {"mae": mae, "max_delta": max_delta, "frac_over_8": frac_over_8,
+            "diff_px": int((d.max(axis=2) > 0).sum())}
+
+
+# What `parity` requires of the two renderers: identical outside the regions the
+# scenario sets aside, and the divergences it may set aside are the ones in
+# docs/design-decisions/renderer-divergences.md — nothing is tolerated silently.
+PARITY_DEFAULT = {"mae": 0.05, "max_delta": 2, "frac_over_8": 0.0}
+
+
+def parity_spec(scenario):
+    """The scenario's `parity:` block on top of the strict defaults.
+
+    `exclude` is a list of rectangles `[x, y, w, h]` where the renderers are
+    allowed to differ (the linear blending of the Vulkan two-pass pathway lands
+    there, see the divergences doc); every pixel outside them has to match.
+    """
+    spec = dict(PARITY_DEFAULT)
+    own = scenario.get("parity") or {}
+    for key in ("mae", "max_delta", "frac_over_8"):
+        if key in own:
+            spec[key] = own[key]
+    spec["exclude"] = own.get("exclude") or []
+    # `captures` narrows the comparison to the captures where the renderers
+    # have to agree: a capture that contains a shadow does not, and there is no
+    # point in excluding its whole area
+    spec["captures"] = own.get("captures")
+    return spec
+
+
+def metrics_masked(a, b, exclude):
+    """`metrics()` with the excluded rectangles set aside.
+
+    The pixel count, the MAE and the fraction off by more than 8 are computed on
+    the remaining pixels only: excluding a region must not make the average
+    forgiving for the rest of the frame.
+    """
+    if a.shape != b.shape:
+        return None
+    d = np.abs(a.astype(np.int32) - b.astype(np.int32))
+    keep = np.ones(d.shape[:2], dtype=bool)
+    for x, y, w, h in exclude:
+        keep[max(0, y):max(0, y + h), max(0, x):max(0, x + w)] = False
+    if not keep.any():
+        return None
+    d = d[keep]
+    return {"mae": float(d.mean()), "max_delta": int(d.max()),
+            "frac_over_8": float((d.max(axis=1) > 8).mean()),
+            "diff_px": int((d.max(axis=1) > 0).sum()),
+            "px": int(keep.sum())}
+
+
+def over_threshold(m, th, mae=None):
+    """Whether a metrics dict is over the thresholds.
+
+    All three numbers are checked: a low average does not excuse a few
+    badly wrong pixels (a corner that is not cut, a stray border), which is
+    exactly what `mae` alone hides. `mae` overrides the MAE limit only — an
+    assertion's `max` is about its own region, not about max_delta.
+    """
+    limit = th["mae"] if mae is None else mae
+    return (m["mae"] > limit or m["max_delta"] > th["max_delta"]
+            or m["frac_over_8"] > th["frac_over_8"])
+
+
+def describe(m, th, mae=None):
+    """The metrics against their limits, for failure messages."""
+    limit = th["mae"] if mae is None else mae
+    return ("MAE %.2f/%.2f, max_delta %d/%d, %.2f%%/%.2f%% of pixels off by >8"
+            % (m["mae"], limit, m["max_delta"], th["max_delta"],
+               m["frac_over_8"] * 100, th["frac_over_8"] * 100))
+
+
+def threshold_for(scenario):
+    """The appropriate threshold: the type of the effect tested (or the
+    general default), with the scenario's `thresholds` on top.
+
+    The scenario may set only some of the keys: a missing one used to be a
+    KeyError at assertion time instead of falling back to the kind's value.
+    """
+    kind = scenario.get("kind")
+    th = dict(THRESHOLDS.get(kind, THRESHOLDS["default"]))
+    own = scenario.get("thresholds")
+    if isinstance(own, dict):
+        if isinstance(own.get("default"), dict):
+            own = own["default"]
+        for key in ("mae", "max_delta", "frac_over_8"):
+            if key in own:
+                th[key] = own[key]
+    return th
+
+
+def save_diff(a, b, out_path, rect=None):
+    """Side-by-side + heatmap, so it can be investigated without AI."""
+    ia = Image.fromarray(a.astype(np.uint8))
+    ib = Image.fromarray(b.astype(np.uint8))
+    d = np.abs(a.astype(np.int32) - b.astype(np.int32)).max(axis=2)
+    heat = np.zeros((*d.shape, 3), dtype=np.uint8)
+    heat[..., 0] = np.clip(d * 8, 0, 255).astype(np.uint8)
+    heat[..., 1] = np.clip(d * 2, 0, 255).astype(np.uint8)
+    ih = Image.fromarray(heat)
+    if rect:
+        box = (rect[0], rect[1], rect[2], rect[3])
+        ia, ib, ih = ia.crop(box), ib.crop(box), ih.crop(box)
+    w, h = ia.size
+    canvas = Image.new("RGB", (w * 3, h), (0, 0, 0))
+    canvas.paste(ia, (0, 0))
+    canvas.paste(ib, (w, 0))
+    canvas.paste(ih, (w * 2, 0))
+    canvas.save(out_path)
+
+
+class Runner:
+    """Run a scenario."""
+
+    def __init__(self, compositor, scenario, outdir):
+        self.comp = compositor
+        self.sc = scenario
+        self.ctl = compositor.control
+        self.outdir = outdir
+        self.dumps = {}
+        self.clients = []
+        self.perf = {}  # name -> {file, median, p95, min, max, n}
+        # the outputs the scenario created, in that order: 0 is the one the
+        # compositor started with (filled in from frame_stats on first use)
+        self.outputs = []
+        # name -> (width, height): a capture is checked against the size of the
+        # output it came from, not against the scenario's single `output:`
+        self.output_sizes = {}
+        size = str((scenario.get("env") or {}).get("output") or "").lower()
+        m = re.match(r"^(\d+)x(\d+)$", size)
+        self.expected_size = (int(m.group(1)), int(m.group(2))) if m else DEFAULT_SIZE
+
+    def do(self, line, timeout=None):
+        """Send a command and reject ERR: a silently ignored `move` would
+        produce identical captures and a test that "passes" without testing."""
+        r = self.ctl.cmd(line, timeout)
+        if r.startswith("ERR"):
+            raise RuntimeError("command `%s` failed: %s" % (line, r))
+        return r
+
+    def client_id(self, value):
+        """In scenarios, small numbers are the *spawn order* (0 = the first
+        client started by the scenario), not the compositor id: the id depends on
+        what other clients exist and would make scenarios fragile."""
+        idx = int(value)
+        if 0 <= idx < len(self.clients):
+            return self.clients[idx]
+        return idx
+
+    def dump(self, name, output=None):
+        path = os.path.join(self.outdir, name + ".ppm")
+        target = self.output_name(output)
+        r = self.do("dump_framebuffer %s %s" % (target, path))
+        if not r.startswith("OK"):
+            raise RuntimeError("dump %s failed: %s" % (name, r))
+        if os.path.getsize(path) < 20:
+            raise RuntimeError("dump %s is empty (did the compositor not render?)" % name)
+        with Image.open(path) as im:
+            size = im.size
+        want = self.output_sizes.get(target, self.expected_size)
+        if size != want:
+            raise RuntimeError(
+                "output %s is %dx%d, but the scenario expects %dx%d — the "
+                "baselines and assertion rectangles would be wrong"
+                % (target, size[0], size[1], want[0], want[1]))
+        self.dumps[name] = path
+        return path
+
+    def dump_partial(self, name, output=None):
+        """Capture the frame *without* redrawing everything.
+
+        `dump` damages the whole output first, so it only ever shows a complete
+        frame — the one thing it cannot show is what a partial render left on
+        screen. This capture commits with a single pixel of damage and reads the
+        result: the pixels the compositor did not redraw are still there. A
+        scenario compares it with the full render of the same state.
+        """
+        name = str(name)
+        path = os.path.join(self.outdir, name + ".ppm")
+        target = self.output_name(output)
+        r = self.do("dump_partial %s %s" % (target, path))
+        if not r.startswith("OK"):
+            raise RuntimeError("partial dump %s failed: %s" % (name, r))
+        if not os.path.exists(path) or os.path.getsize(path) < 20:
+            raise RuntimeError("partial dump %s is empty (see %s)" % (name, DWL_LOG))
+        want = self.output_sizes.get(target, self.expected_size)
+        with Image.open(path) as im:
+            if im.size != want:
+                raise RuntimeError("partial dump %s from %s is %dx%d, expected "
+                                   "%dx%d" % (name, target, im.size[0], im.size[1],
+                                              want[0], want[1]))
+        self.dumps[name] = path
+        return path
+
+    def stats(self):
+        """frame_stats → dict: frames, bgs (mapped backgrounds), clients, mapped,
+        plus the skipped-effect counters blur_no_blend, blur_zero_radius,
+        shadow_no_node and corner_no_round."""
+        r = self.do("frame_stats")
+        st = {"raw": r}
+        for key in ("frames", "bgs", "clients", "layers", "mapped", "popups",
+                    "blur_no_blend", "blur_zero_radius", "shadow_no_node",
+                    "corner_no_round", "fx_bytes", "animations"):
+            m = re.search(r"\b%s=(\d+)" % key, r)
+            st[key] = int(m.group(1)) if m else 0
+        m = re.search(r"OK frame_stats (\S+) frames=", r)
+        st["output"] = m.group(1) if m else "HEADLESS-1"
+        return st
+
+    def output_name(self, which=None):
+        """The name of an output, for the capture commands.
+
+        `which` is an index in creation order — 0 is the output the compositor
+        started with, 1 the first one a scenario added — or a name as it is.
+        """
+        if not self.outputs:
+            primary = self.stats()["output"]
+            self.outputs.append(primary)
+            self.output_sizes[primary] = self.expected_size
+        if which is None:
+            which = 0
+        if isinstance(which, str) and not which.isdigit():
+            return which
+        index = int(which)
+        if index >= len(self.outputs):
+            raise RuntimeError("output %d does not exist: the scenario created "
+                               "%d, see add_output"
+                               % (index, len(self.outputs)))
+        return self.outputs[index]
+
+    def settle(self, frames=1):
+        """Wait for a confirmed frame commit — NOT a fixed sleep.
+
+        The `settle` command in the compositor damages the whole screen and only
+        replies at the next frame commit. If it does not come, the run fails:
+        an ignored settle would mean captures from the old frame.
+        """
+        for _ in range(max(1, int(frames))):
+            r = self.do("settle")
+            if not r.startswith("OK"):
+                raise RuntimeError("settle failed: %s (see %s)" % (r, DWL_LOG))
+
+    def output_transform(self, name):
+        """Rotate or mirror the output (the dwl control channel command).
+
+        The scene coordinates and the layout box follow the transform, and the
+        compositor renders the scene into the output buffer turned around: the
+        dumps keep the mode's size, but their pixels are in the buffer's own
+        coordinates, not the upright ones.
+        """
+        name = name.strip().lower().replace("_", "-")
+        self.do("output_transform %s" % name)
+        # dwl redid the layout, the root background and the layer arrangement;
+        # a full-damage frame makes the next capture current
+        self.settle()
+
+    def output_size(self, size):
+        """Resize the output with a custom mode (the dwl control command).
+
+        The effects of an output are per size: the renderer rebuilds them on
+        the next frame, destroying the old ones while the commands of the last
+        frames may still be in flight — the lifetime `vk_fx_resize` covers.
+        The captures from here on are the new size, so `expected_size` moves
+        with them.
+        """
+        m = re.match(r"^(\d+)\s*[x, ]\s*(\d+)$", str(size).strip().lower())
+        if not m:
+            raise RuntimeError("output_size: expected WxH, got %r" % (size,))
+        width, height = int(m.group(1)), int(m.group(2))
+        self.do("output_size %d %d" % (width, height))
+        self.expected_size = (width, height)
+        # the command resizes every output
+        for name in self.outputs:
+            self.output_sizes[name] = (width, height)
+        # dwl redid the layout, the root background and the layer arrangement,
+        # and the renderer rebuilt the effects of this output
+        self.settle()
+
+    def add_output(self, size):
+        """Create another headless output (the dwl control command).
+
+        dwl lays it out next to the ones already there, with its own scene
+        output, damage and commit, and the effects' buffers are per output. The
+        captures then name the output they come from (`dump: {name: x, output:
+        1}`), so a scenario can show that a window crossing the seam is drawn on
+        both and that a change reaches each output's damage.
+        """
+        m = re.match(r"^(\d+)\s*[x, ]\s*(\d+)$", str(size).strip().lower())
+        if not m:
+            raise RuntimeError("add_output: expected WxH, got %r" % (size,))
+        # the compositor's own output is index 0: learn its name before the
+        # new one takes the next index (frame_stats reports it)
+        self.output_name(0)
+        r = self.do("add_output %d %d" % (int(m.group(1)), int(m.group(2))))
+        name = r.split()[-1]
+        if not name:
+            raise RuntimeError("add_output: no output name in %r" % (r,))
+        self.outputs.append(name)
+        self.output_sizes[name] = (int(m.group(1)), int(m.group(2)))
+        # the new output is committed and laid out, so the next capture of it is
+        # a complete frame
+        self.settle()
+        return name
+
+    def perf_workload(self, spec):
+        """Run a frame-time workload: `frames` frames, each damaging `rect`
+        (scene coordinates, e.g. the sampling ring of a window), after
+        `warmup` frames that are discarded.
+
+        `perf_frame` ACKs at the frame commit, so the workload is one frame per
+        command and not "as fast as the socket allows". One extra frame is sent
+        at the end: the render time of a frame is read on the following one, so
+        otherwise the last sample would be lost.
+        """
+        name = spec["name"]
+        frames = int(spec.get("frames", 200))
+        warmup = int(spec.get("warmup", 0))
+        x, y, w, h = [int(v) for v in spec["rect"]]
+
+        def frames_of(n):
+            for _ in range(n + 1):
+                self.do("perf_frame %d %d %d %d" % (x, y, w, h))
+
+        if warmup:
+            self.do("perf_start")
+            frames_of(warmup)
+        self.do("perf_start")
+        frames_of(frames)
+        path = os.path.join(self.outdir, "perf_%s.txt" % name)
+        r = self.do("perf_stop %s" % path)
+        try:
+            n = int(r.split()[-1])
+        except (ValueError, IndexError):
+            n = 0
+
+        samples = []
+        if os.path.exists(path):
+            with open(path) as f:
+                samples = [int(line) / 1e6 for line in f if line.strip()]
+        if not samples:
+            raise RuntimeError("perf %s: no samples (see %s)" % (name, DWL_LOG))
+        if len(samples) < frames // 2:
+            # A driver whose timer cannot be read (NVIDIA's GLES2 returns 0 for
+            # GL_TIMESTAMP_EXT) loses almost every sample; reporting the few
+            # survivors as a median hides that instead of failing.
+            raise RuntimeError("perf %s: only %d of %d frames gave a timer "
+                               "reading; the render timer is not usable on this "
+                               "driver (see %s)" % (name, len(samples), frames,
+                                                    DWL_LOG))
+        samples.sort()
+        med = samples[len(samples) // 2]
+        p95 = samples[min(len(samples) - 1, int(len(samples) * 0.95))]
+        self.perf[name] = {
+            "file": path, "n": len(samples), "median": med, "p95": p95,
+            "min": samples[0], "max": samples[-1],
+        }
+        log("  perf %-22s n=%-4d median %.2f ms  p95 %.2f ms  (min %.2f, max %.2f)"
+            % (name, len(samples), med, p95, samples[0], samples[-1]))
+        if n and n != len(samples):
+            raise RuntimeError("perf %s: compositor wrote %d samples, read %d"
+                               % (name, n, len(samples)))
+
+    def wait_stat_total(self, target, timeout=None):
+        # Firefox needs ~15s to start (profile, JIT, shader), so
+        # the default 10s limit is not enough: the timeout is per scenario.
+        if timeout is None:
+            timeout = CLIENT_WAIT_TIMEOUT
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st = self.stats()
+            # `mapped`, not `clients`: a client exists in the list before it has
+            # a surface, so waiting on `clients` would pass before
+            # the window is mapped (and moved where it should be).
+            if st["mapped"] + st["layers"] >= target:
+                return True
+            time.sleep(0.02)
+        raise RuntimeError(
+            "timeout: clients+layers did not reach %d (see %s)" % (target, DWL_LOG))
+
+    def wait_stat(self, key, target, cmp="ge", timeout=10.0):
+        """Wait for a value from frame_stats (bgs, clients) — no blind sleep:
+        it is known exactly what event must happen."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            v = self.stats()[key]
+            if (v >= target) if cmp == "ge" else (v <= target):
+                return True
+            time.sleep(0.02)
+        raise RuntimeError(
+            "timeout: %s did not reach %s %d (see %s)" % (key, cmp, target, DWL_LOG))
+
+    def run(self):
+        """Run the scenario steps; returns (dumps,clients)."""
+        for step in self.sc.get("steps", []):
+            self.apply_step(step)
+        return self.dumps
+
+    def apply_step(self, step):
+        """Run a single step. A string is treated as the step name
+        (e.g. `settle`), a key/value pair otherwise."""
+        if isinstance(step, str):
+            step = {step: None}
+        if os.environ.get("DWL_TEST_TRACE"):
+            log("  step %s" % (step,))
+        for key, value in step.items():
+            if key == "dump":
+                if isinstance(value, dict):
+                    self.dump(value.get("name"), value.get("output", 0))
+                else:
+                    self.dump(str(value))
+            elif key == "add_output":
+                self.add_output(value)
+            elif key == "settle":
+                n = 1
+                if value:
+                    n = int(value)
+                self.settle(n)
+            elif key == "settle_frames":
+                self.settle(int(value))
+            elif key == "set_wallpaper":
+                self.set_wallpaper(str(value))
+            elif key == "kill_wallpaper":
+                self.kill_wallpaper()
+            elif key == "spawn_client":
+                self.spawn_client(str(value))
+            elif key == "kill_client":
+                self.kill_client(int(value))
+            elif key == "signal":
+                parts = str(value).split()
+                self.do("signal_client %d %s" % (self.client_id(parts[0]), parts[1]))
+            elif key == "focus":
+                self.do("focus %d" % self.client_id(value))
+            elif key == "unfocus":
+                self.do("unfocus %d" % self.client_id(value))
+            elif key == "float":
+                parts = str(value).split()
+                self.do("float %d %s" % (self.client_id(parts[0]),
+                                         parts[1] if len(parts) > 1 else 1))
+            elif key == "move":
+                parts = str(value).split()
+                self.do("move %d %s %s" % (self.client_id(parts[0]), parts[1], parts[2]))
+            elif key == "resize":
+                parts = str(value).split()
+                self.do("resize %d %s %s" % (self.client_id(parts[0]), parts[1], parts[2]))
+            elif key == "fullscreen":
+                self.do("fullscreen %d" % self.client_id(value))
+            elif key == "restore":
+                self.do("restore %d" % self.client_id(value))
+            elif key == "damage_full":
+                self.do("damage_full")
+            elif key == "output_transform":
+                self.output_transform(str(value))
+            elif key == "output_size":
+                self.output_size(value)
+            elif key == "dump_partial":
+                if isinstance(value, dict):
+                    self.dump_partial(value.get("name"), value.get("output", 0))
+                else:
+                    self.dump_partial(value)
+            elif key == "wait_stat":
+                # wait_stat: {popups: 0, cmp: le} — no blind sleep: the
+                # compositor reports the counter, the harness waits for it
+                spec = dict(value)
+                cmp = spec.pop("cmp", "ge")
+                for k, v in spec.items():
+                    self.wait_stat(k, int(v), cmp=cmp)
+            elif key == "check_stat":
+                # check_stat: {blur_no_blend: 0} — waits for the exact value of
+                # a frame_stats counter (not a blind sleep).
+                spec = dict(value)
+                for k, v in spec.items():
+                    st = self.stats()
+                    got = int(st.get(k, 0))
+                    want = int(v)
+                    if got != want:
+                        raise RuntimeError("check_stat %s: %d != %d (see %s)"
+                                           % (k, got, want, DWL_LOG))
+            elif key == "animation":
+                # the open animation's length for the windows mapped from here
+                # on, 0 to disable it
+                self.do("animation %d" % int(value))
+            elif key == "animation_clock":
+                # pins the clock the animation's progress is read from, so a
+                # capture lands on a known frame instead of on however long the
+                # last command took; `now` goes back to the real one
+                self.do("animation_clock %s" % value)
+            elif key == "set_blur_xray":
+                self.do("set_blur_xray %d" % int(value))
+            elif key == "perf":
+                self.perf_workload(value)
+            else:
+                raise RuntimeError("unknown step: %s" % key)
+
+    def set_wallpaper(self, path):
+        full = path if os.path.isabs(path) else os.path.join(ASSETS, path)
+        if not os.path.exists(full):
+            raise RuntimeError("missing asset: %s" % full)
+        self.do("set_wallpaper %s" % full)
+        # the ACK only means "client started"; we wait for the background
+        # surface to be mapped, otherwise the capture might catch the old wallpaper
+        self.wait_stat("bgs", 1)
+        self.settle()
+
+    def kill_wallpaper(self):
+        self.do("kill_wallpaper")
+        self.wait_stat("bgs", 0, cmp="le")
+        self.settle()
+
+    def spawn_client(self, cmdline):
+        cmdline = resolve_command_path(cmdline.strip())
+        # `test_window` is the test client itself: it is invoked by absolute path,
+        # so the scenario does not depend on the compositor's PATH
+        if cmdline.startswith("test_window"):
+            binary = os.path.join(HERE, "test_window")
+            if not os.path.exists(binary):
+                raise RuntimeError("missing %s (run `make test-tools`)" % binary)
+            cmdline = binary + cmdline[len("test_window"):]
+        # Firefox: an old instance (from the previous scenario) locks
+        # the profile, and the new instance either exits immediately or fights the
+        # old one. We use a copy of the profile in a temporary directory, so
+        # each run has its own profile. We do not touch the user's
+        # Firefox (different path).
+        if "firefox-nightly" in cmdline:
+            for path in re.findall(r"(\S*firefox-nightly(?:\.sh)?)", cmdline):
+                # one instance per profile: an old one would keep the lock of
+                # the copy we are about to make (and rewrite it)
+                base = os.path.dirname(path)
+                binary = os.path.join(base, "firefox")
+                prof = os.path.join(base, "profile")
+                if not os.path.exists(binary):
+                    continue
+                subprocess.run(["pkill", "-f", binary], capture_output=True)
+                tmp = tempfile.mkdtemp(prefix="dwl-ff-profile-")
+                shutil.copytree(prof, os.path.join(tmp, "profile"),
+                    dirs_exist_ok=True)
+                for lock in ("lock", ".parentlock"):
+                    try:
+                        os.unlink(os.path.join(tmp, "profile", lock))
+                    except OSError:
+                        pass
+                cmdline = cmdline.replace(path, "%s -profile %s" % (binary,
+                    os.path.join(tmp, "profile")))
+                # pkill returns before the process is gone, and a blind sleep
+                # is either too short or wasted: poll for it to disappear.
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    if subprocess.run(["pgrep", "-f", binary],
+                                      capture_output=True).returncode != 0:
+                        break
+                    time.sleep(0.02)
+        before = self.stats()
+        # the ACK comes when the client has actually been created (not when the
+        # child from `sh -c` started): Firefox can easily exceed the default 10s
+        # socket limit, so we wait as long as it takes, and also for the mapping.
+        r = self.do("spawn_client %s" % cmdline, timeout=CLIENT_WAIT_TIMEOUT)
+        if r.startswith("OK spawn_client"):
+            cid = int(r.split()[-1])
+            # 0 = layer-shell (fuzzel, mako): it has no move/focus/resize
+            self.clients.append(cid)
+        # a layer-shell does not appear in `clients`, so we wait for the sum.
+        # `mapped` (not `clients`): the client exists in the list before it has
+        # a surface, and moving it (move/float) must be done on
+        # the already mapped window.
+        self.wait_stat_total(before["mapped"] + before["layers"] + 1)
+        self.settle()
+
+    def kill_client(self, cid):
+        self.do("kill_client %d" % self.client_id(cid))
+        self.settle()
+
+
+def check_asserts(scenario, dumps, name, label=None):
+    """Check the scenario assertions. Returns (ok, message).
+
+    `name` names the baseline files; `label` names the diff images, which has
+    to be per renderer when one scenario runs on several.
+
+    Assertion format (see docs/building-and-testing.md):
+      differs: [a1, b]      — one pair; or [[a1, b], [c, d]] for several
+      equals:  [a1, a2]
+      region_mae: {a: ..., b: ..., rect: [x, y, w, h], min: N}
+      region_stats: {img: ..., rect: [...], mean_min: [r, g, b],
+                     mean_max: [...], std_max: [...], range_max: [...]}
+    All `rect`s are (x, y, width, height), as with `count_range`
+    and `regions_equal`.
+    """
+    th = threshold_for(scenario)
+    tag = label or name
+    imgs = {k: load_image(v) for k, v in dumps.items()}
+
+    def pairs(spec):
+        """Normalize a list of pairs: [a, b] or [[a, b], ...]."""
+        if not spec:
+            return []
+        if all(isinstance(p, (list, tuple)) for p in spec):
+            return [tuple(p) for p in spec]
+        return [tuple(spec)]
+
+    for a in scenario.get("asserts", []):
+        if "differs" in a:
+            for x, y in pairs(a["differs"]):
+                if x not in imgs or y not in imgs:
+                    return False, "missing capture: %s" % [x, y]
+                m = metrics(imgs[x], imgs[y])
+                if m is None:
+                    return False, "%s and %s have different dimensions" % (x, y)
+                if m["mae"] < 0.05 and m["diff_px"] == 0:
+                    return False, "%s and %s are identical (nothing changed)" % (x, y)
+        if "equals" in a:
+            for x, y in pairs(a["equals"]):
+                if x not in imgs or y not in imgs:
+                    return False, "missing capture: %s" % [x, y]
+                m = metrics(imgs[x], imgs[y])
+                if m is None:
+                    return False, "%s and %s have different dimensions" % (x, y)
+                if over_threshold(m, th):
+                    save_diff(imgs[x], imgs[y],
+                              os.path.join(FAILURES, "%s_%s_vs_%s.png" % (tag, x, y)))
+                    return False, ("%s vs %s: %s over threshold"
+                                  % (x, y, describe(m, th)))
+        if "region_differs" in a or "region_equals" in a:
+            key = "region_differs" if "region_differs" in a else "region_equals"
+            r = a[key]
+            x, y = r["a"], r["b"]
+            if x not in imgs or y not in imgs:
+                return False, "missing capture: %s" % (x, y)
+            # the rect is (x, y, w, h); metrics/save_diff want corners
+            rect = None
+            if r.get("rect"):
+                rx, ry, rw, rh = [int(v) for v in r["rect"]]
+                if rw <= 0 or rh <= 0:
+                    return False, ("invalid rect in %s: [%d, %d, %d, %d] (w/h > 0)"
+                                   % (key, rx, ry, rw, rh))
+                rect = [rx, ry, rx + rw, ry + rh]
+            m = metrics(imgs[x], imgs[y], rect)
+            if m is None:
+                return False, "%s and %s have different dimensions" % (x, y)
+            if key == "region_differs":
+                ok = m["mae"] >= float(r.get("min", 5.0))
+                why = "MAE %.2f < min %.2f (the region did not change)" % (
+                    m["mae"], float(r.get("min", 5.0)))
+            else:
+                limit = float(r.get("max", th["mae"]))
+                ok = not over_threshold(m, th, limit)
+                why = "%s (the region should have been identical)" % describe(m, th, limit)
+            if not ok:
+                save_diff(imgs[x], imgs[y],
+                          os.path.join(FAILURES, "%s_%s_vs_%s.png" % (tag, x, y)),
+                          rect)
+                return False, "%s %s vs %s: %s" % (key, x, y, why)
+        if "regions_equal" in a:
+            # two regions from two different captures must be
+            # identical: used to compare the border ring around
+            # a Firefox client with the one around a simple client
+            # (same corner type, but different scene structures)
+            r = a["regions_equal"]
+            x, y = r["a"], r["b"]
+            if x not in imgs or y not in imgs:
+                return False, "missing capture"
+            r1 = [int(v) for v in r["rect1"]]
+            r2 = [int(v) for v in r["rect2"]]
+            i1 = imgs[x][r1[1]:r1[1] + r1[3], r1[0]:r1[0] + r1[2]]
+            i2 = imgs[y][r2[1]:r2[1] + r2[3], r2[0]:r2[0] + r2[2]]
+            m = metrics(i1, i2)
+            if m is None:
+                return False, "the regions have different dimensions"
+            limit = float(r.get("max", 1.0))
+            ok = not over_threshold(m, th, limit)
+            why = "%s (the regions must be identical)" % describe(m, th, limit)
+            if not ok:
+                save_diff(i1, i2,
+                          os.path.join(FAILURES, "%s_%s_vs_%s.png" % (tag, x, y)))
+                return False, "regions_equal %s vs %s: %s" % (x, y, why)
+        if "count_range" in a:
+            # number of pixels in a region that fall within a
+            # color range. Robust to the client's exact position
+            # (the 1 px ring pixels are antialiased, so a specific
+            # pixel may be teal or a blend with the background)
+            p = a["count_range"]
+            img_name = p["img"]
+            if img_name not in imgs:
+                return False, "missing capture: %s" % img_name
+            x0, y0, w, h = [int(v) for v in p["rect"]]
+            reg = imgs[img_name][y0:y0 + h, x0:x0 + w]
+            lo = list(p.get("min") or [0, 0, 0])
+            hi = list(p.get("max") or [255, 255, 255])
+            inside = np.all((reg >= np.array(lo)) & (reg <= np.array(hi)), axis=2)
+            n = int(inside.sum())
+            want_min = int(p.get("min_count", 0))
+            want_max = int(p.get("max_count", 10 ** 9))
+            if not (want_min <= n <= want_max):
+                save_diff(imgs[img_name], imgs[img_name],
+                          os.path.join(FAILURES, "%s_%s_count.png" % (tag, img_name)),
+                          [x0, y0, x0 + w, y0 + h])
+                return False, ("%d pixels in range in %s, expected %d..%d"
+                               % (n, p["rect"], want_min, want_max))
+        if "pixel" in a:
+            # a single point: catches "black corner" / the wrong color without
+            # depending on the average of a large region
+            p = a["pixel"]
+            img_name = p["img"]
+            if img_name not in imgs:
+                return False, "missing capture: %s" % img_name
+            x, y = int(p["at"][0]), int(p["at"][1])
+            want = p["near"]
+            tol = float(p.get("tol", 8))
+            got = imgs[img_name][y, x]
+            delta = max(abs(int(got[i]) - int(want[i])) for i in range(3))
+            if delta > tol:
+                return False, ("pixel %d,%d in %s: %s, expected %s ±%d"
+                               % (x, y, img_name, list(got), list(want), tol))
+        if "pixel_range" in a:
+            # per-channel range, not exact color: catches "shadow present" and
+            # "corner clipped" without depending on the exact blend value
+            p = a["pixel_range"]
+            img_name = p["img"]
+            if img_name not in imgs:
+                return False, "missing capture: %s" % img_name
+            x, y = int(p["at"][0]), int(p["at"][1])
+            lo = list(p.get("min") or [0, 0, 0])
+            hi = list(p.get("max") or [255, 255, 255])
+            got = [int(v) for v in imgs[img_name][y, x]]
+            for c in range(3):
+                if got[c] < lo[c] or got[c] > hi[c]:
+                    return False, ("pixel %d,%d in %s: %s, outside [%s, %s]"
+                                   % (x, y, img_name, got, lo, hi))
+        if "region_stats" in a:
+            # aggregate properties instead of a golden image: the mean says
+            # which colours are there, the spread says whether the region is
+            # smooth (a blurred backdrop) or still a checkerboard (not
+            # blurred), so the numbers survive a config change that only
+            # affects an unrelated effect
+            p = a["region_stats"]
+            img_name = p["img"]
+            if img_name not in imgs:
+                return False, "missing capture: %s" % img_name
+            stats = region_stats(imgs[img_name], p["rect"])
+            if stats is None:
+                return False, "region_stats %s: empty rect" % (p["rect"],)
+            for key in ("mean_min", "mean_max", "std_max", "range_max"):
+                v = p.get(key)
+                if isinstance(v, (list, tuple)) and len(v) != 3:
+                    return False, ("region_stats %s: %s needs one value per "
+                                   "channel" % (p["rect"], key))
+
+            def bounds(name):
+                v = p.get(name)
+                if v is None:
+                    return None
+                if isinstance(v, (int, float)):
+                    return [float(v)] * 3
+                return [float(x) for x in v]
+
+            lo, hi = bounds("mean_min"), bounds("mean_max")
+            std_max, range_max = bounds("std_max"), bounds("range_max")
+            mean = [round(x, 2) for x in stats["mean"]]
+            std = [round(x, 2) for x in stats["std"]]
+            spread = [round(stats["max"][c] - stats["min"][c], 2)
+                      for c in range(3)]
+            for c in range(3):
+                if lo and stats["mean"][c] < lo[c]:
+                    return False, ("region_stats %s in %s: mean %s, below %s"
+                                   % (p["rect"], img_name, mean, lo))
+                if hi and stats["mean"][c] > hi[c]:
+                    return False, ("region_stats %s in %s: mean %s, above %s"
+                                   % (p["rect"], img_name, mean, hi))
+                if std_max and stats["std"][c] > std_max[c]:
+                    return False, ("region_stats %s in %s: std %s, above %s"
+                                   % (p["rect"], img_name, std, std_max))
+                if range_max and spread[c] > range_max[c]:
+                    return False, ("region_stats %s in %s: range %s, above %s"
+                                   % (p["rect"], img_name, spread, range_max))
+        if "equals_baseline" in a:
+            if len(scenario_renderers(scenario)) > 1:
+                return False, ("equals_baseline cannot be combined with "
+                               "env.renderers: a baseline is one renderer's image")
+            for x in a["equals_baseline"]:
+                base = os.path.join(BASELINE, "%s_%s.png" % (name, x))
+                if not os.path.exists(base):
+                    return False, "missing baseline: %s (run update-baseline)" % base
+                ref = load_image(base)
+                if x not in imgs:
+                    return False, "missing capture: %s" % x
+                m = metrics(imgs[x], ref)
+                if m is None:
+                    return False, "%s: dimension different from baseline (%s)" % (x, base)
+                if over_threshold(m, th):
+                    save_diff(imgs[x], ref,
+                              os.path.join(FAILURES, "%s_%s_vs_baseline.png" % (tag, x)))
+                    return False, ("%s vs baseline: %s over threshold"
+                                   % (x, describe(m, th)))
+    return True, ""
+
+
+# The Vulkan validation layer, with the feature the effects have to stay clean
+# under: an unsynchronized color attachment access around the pass the effects
+# suspend is invisible in the picture and only shows up as a hang later (see
+# `--validate` and docs/building-and-testing.md).
+VALIDATION_ENV = {
+    "VK_INSTANCE_LAYERS": "VK_LAYER_KHRONOS_validation",
+    "VK_LAYER_ENABLES":
+        "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT",
+}
+
+
+def scenario_renderers(sc):
+    """The renderers a scenario has to pass on, in order.
+
+    `env.renderers: [gles2, vulkan]` runs the same file once per renderer, so a
+    scenario whose assertions hold on both does not need a second YAML copy
+    (the `vk_*` duplicates this replaced). A scenario that needs different
+    numbers per renderer still keeps `env.renderer` and one file each.
+    """
+    env = sc.get("env") or {}
+    renderers = env.get("renderers")
+    if renderers:
+        return [str(r) for r in renderers]
+    return [env.get("renderer", "gles2")]
+
+
+def scenario_compositor(sc, mode, validate=False):
+    """A compositor set up from the scenario's `env`.
+
+    `renderer` and `software` are constructor arguments, not environment: the
+    scenario's `env` is stripped of them before it reaches the child, so they
+    have to be read here (a scenario asking for `renderer: vulkan` used to run
+    on GLES2, which silently tests the wrong renderer).
+
+    `validate` adds the Vulkan validation layer to the child's environment; the
+    layer is Vulkan-only, so on a scenario that asks for GLES2 it does nothing.
+    """
+    env = dict(sc.get("env") or {})
+    if validate:
+        env.update(VALIDATION_ENV)
+    return Compositor(renderer=env.get("renderer", "gles2"),
+                      software=env.get("software", True),
+                      env_extra=env, mode=mode)
+
+
+# VUIDs owned by the render timer's lifetime, not by the effects' objects: the
+# perf workload times every frame with a `wlr_render_timer`, and destroying its
+# query pool while the device may still write the timestamps is invalid use.
+# wlroots in this tree waits for the timestamps before destroying the pool, so a
+# run here does not produce it; the exclusion is what is left for the case where
+# that wait gives up after its 200 ms bound. The objects this check owns are the
+# effects' (images, framebuffers, render passes, pipelines, descriptor sets), so
+# this one is left out rather than papering over it.
+UPSTREAM_VUIDS = ("VUID-vkDestroyQueryPool-queryPool-00793",)
+
+
+def validation_errors():
+    """The errors the validation layer reported for the last compositor, or
+    None if there is no log to read.
+
+    Both kinds are collected, because both are the effects' own bugs: the
+    synchronization hazards (`hazard detected`, the accesses around the pass
+    they suspend) and the VUIDs about destroyed objects — teardown and the
+    resize in the middle of a session destroy the images, framebuffers, render
+    passes, pipelines and descriptor sets of an output's effects, and a
+    scenario that quits while a frame is in flight makes that lifetime visible
+    (`vk_fx_resize`, and the end of every scenario). The layer used to report
+    those for upstream code as well, because the compositor was killed before
+    it could clean up; the harness now lets it finish its own teardown, and
+    `fx_destroy()` waits for the device, so the log is expected to be empty.
+    """
+    try:
+        with open(DWL_LOG, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+    errors = []
+    for line in text.splitlines():
+        if "hazard detected" not in line and "VUID" not in line:
+            continue
+        if any(vuid in line for vuid in UPSTREAM_VUIDS):
+            continue
+        errors.append(re.sub(r"^\S+ \[[A-Z]+\] \[[^\]]+\] ", "", line)[:200])
+    return errors
+
+
+def validation_loaded():
+    """Whether the layer ran at all (it logs its settings as the instance is
+    created, so a loaded layer always leaves a trace)."""
+    try:
+        with open(DWL_LOG, "rb") as f:
+            return b"vulkan.c:" in f.read()
+    except OSError:
+        return False
+
+
+def config_value(name):
+    """The value of `static const ... name = value;` in the config the suite
+    is built with (CONFIG_DIR/config.h), or None."""
+    try:
+        with open(TEST_CONFIG) as f:
+            text = f.read()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        m = re.match(r"static\s+const\s+\w+\s+" + re.escape(name) +
+                     r"\s*=\s*([^;]+)\s*;", line)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def config_names(path):
+    """The names of the `static const` options a config.h declares."""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return []
+    names = []
+    for line in text.splitlines():
+        line = line.split("/*")[0].strip()
+        if not re.match(r"static\s+const\b", line):
+            continue
+        # `static const char *const name[] = ...`: the name is the identifier
+        # right before the array brackets, which are before the '='
+        m = re.search(r"([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*$",
+                      line.split("=")[0].strip())
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def check_config_drift():
+    """The reference config must offer every option config.def.h offers.
+
+    configs/test/config.h is a copy of config.def.h with a few values changed:
+    the values keyed to the assertions, and nothing else. An option added to
+    config.def.h and not mirrored there leaves the suite validating a
+    configuration the fork no longer ships, and the next regeneration of the
+    baselines starts from another premise; an option left there after being
+    dropped from config.def.h is the same drift in the other direction.
+    Values are allowed to differ, names are not.
+    """
+    ref = os.path.join(PROJ, "config.def.h")
+    ref_names = config_names(ref)
+    test_names = config_names(TEST_CONFIG)
+    missing = [n for n in ref_names if n not in test_names]
+    extra = [n for n in test_names if n not in ref_names]
+    if not missing and not extra:
+        return []
+
+    msg = []
+    if missing:
+        msg.append("missing from %s: %s" % (
+            os.path.relpath(TEST_CONFIG, PROJ), ", ".join(missing)))
+    if extra:
+        msg.append("not in %s: %s" % (
+            os.path.relpath(ref, PROJ), ", ".join(extra)))
+    return msg
+
+
+def autostart_entries(text):
+    """The commands of a config's `autostart` array, comments and NULL aside.
+
+    A capture is only clean if the compositor under it starts nothing by itself:
+    wbg would sit under every scenario and outlive `kill_wallpaper`, dunst would
+    draw over the assertions. `configs/test`'s array is empty for that reason,
+    and the check below is what keeps it empty (see `check_no_autostart()`).
+
+    Returns None when there is no array at all, which is drift of its own.
+    """
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    m = re.search(r"autostart\[\]\s*=\s*\{(.*?)\};", text, re.S)
+    if not m:
+        return None
+    # one line may hold several entries ("dunst", "swaybg -i x",), and an
+    # entry may contain commas, so the strings are matched, not split on ','
+    return re.findall(r'"([^"]*)"', m.group(1))
+
+
+def check_no_autostart():
+    """The reference config must not start anything on its own.
+
+    dwl skips autostart when `DWL_TEST_CONTROL` is in the environment, but that
+    is one `getenv()` in one place, and what makes the suite trustworthy is that
+    the config would be harmless even if it went away: the array is empty. A
+    `swaybg`/`wbg` entry would show up in every capture and survive
+    `kill_wallpaper`; a notification daemon would draw over the assertions.
+    """
+    rel = os.path.relpath(TEST_CONFIG, PROJ)
+    try:
+        text = open(TEST_CONFIG).read()
+    except OSError as e:
+        return ["cannot read %s: %s" % (rel, e)]
+    entries = autostart_entries(text)
+    if entries is None:
+        return ["%s has no autostart array" % rel]
+    return ["autostart entry in %s: %s" % (rel, e) for e in entries]
+
+
+def requires_met(sc):
+    """Check that all `requires:` in the scenario are met in the config the
+    suite is built with.
+
+    Returns (ok, reason): ok=True if all are met, otherwise ok=False
+    with a short explanation.
+    """
+    for key, val in (sc.get("requires") or {}).items():
+        cur = config_value(key)
+        if cur is None or cur != str(val):
+            return False, "%s=%s (%s: %s)" % (
+                key, val, os.path.relpath(TEST_CONFIG, PROJ),
+                "missing" if cur is None else cur)
+
+    # `requires_path:` is for the things that are neither a config value nor a
+    # command on PATH but a file the scenario spawns by path - the Firefox
+    # Nightly install, which lives outside the repository. A missing one is a
+    # skip on this machine, not a failure: without this the scenario spends its
+    # whole timeout waiting for a window that will never map.
+    path = sc.get("requires_path")
+    if path:
+        # `requires_path_env` names a variable that relocates the install, the
+        # same one the script the scenario spawns reads
+        var = sc.get("requires_path_env")
+        if var and os.environ.get(var):
+            path = os.path.join(os.environ[var], os.path.basename(path))
+        full = os.path.expandvars(os.path.expanduser(path))
+        if not os.path.isabs(full):
+            full = os.path.join(PROJ, full)
+        if not os.path.exists(full):
+            return False, "no %s (set FIREFOX_NIGHTLY_DIR to point elsewhere)" % (
+                path)
+    return True, None
+
+
+def run_scenario(scenario_path, outdir, update=False, mode="headless",
+                 validate=False, renderer=None, asserts=True, label=None):
+    """Run one scenario; `renderer` overrides the scenario's own (the parity
+    comparison runs the same file on both), and `asserts=False` skips the
+    scenario's own assertions — `parity` compares the two renderers, it does not
+    re-check the bounds the scenario encodes for the renderer it was written for.
+    `label` is what the log lines and the failure images use: a scenario with
+    `env.renderers` runs once per renderer and the two runs must be told apart.
+    Returns (ok, name, message, dumps): the captures are what `parity` compares."""
+    with open(scenario_path) as f:
+        sc = yaml.safe_load(f)
+    name = sc.get("name") or os.path.basename(scenario_path).rsplit(".", 1)[0]
+    label = label or name
+    if renderer is not None:
+        sc.setdefault("env", {})["renderer"] = renderer
+
+    comp = scenario_compositor(sc, mode, validate=validate)
+    comp.start()
+    try:
+        runner = Runner(comp, sc, outdir)
+        dumps = runner.run()
+    finally:
+        comp.stop()
+
+    # baselines are written before the assertions: otherwise `equals_baseline`
+    # would fail exactly in the run that is supposed to create them
+    if update:
+        save_baseline(sc, dumps, name, comp=comp)
+    ok, msg = (True, "") if not asserts else check_asserts(sc, dumps, name,
+                                                           label=label)
+    if not ok:
+        log("✗ %-38s FAIL: %s" % (label, msg))
+        return False, name, msg, dumps
+
+    if validate and sc.get("env", {}).get("renderer") == "vulkan":
+        # honest validation: a missing layer is a failure, not a note, and the
+        # check is per scenario (the log is truncated per compositor start, so
+        # it always belongs to this scenario)
+        errors = validation_errors()
+        if not validation_loaded():
+            ok, msg = False, ("the Vulkan validation layer did not load - is "
+                              "VkLayer_khronos_validation installed? (see "
+                              "tests/failures/dwl.log)")
+        elif errors is None:
+            ok, msg = False, "no compositor log to check for validation errors"
+        elif errors:
+            for e in errors[:5]:
+                log("  validation: %s" % e)
+            ok, msg = False, ("%d validation error(s), see tests/failures/dwl.log"
+                              % len(errors))
+        if not ok:
+            log("✗ %-38s FAIL: %s" % (label, msg))
+            return False, name, msg, dumps
+
+    if update:
+        log("↑ %-38s baseline updated" % label)
+    else:
+        log("✓ %-38s" % label)
+    return True, name, msg, dumps
+
+
+def save_baseline(sc, dumps, name, comp=None):
+    if len(scenario_renderers(sc)) > 1:
+        raise RuntimeError("a scenario with env.renderers cannot write a "
+                           "baseline: %s" % name)
+    os.makedirs(BASELINE, exist_ok=True)
+    for key, path in dumps.items():
+        im = Image.open(path).convert("RGB")
+        im.save(os.path.join(BASELINE, "%s_%s.png" % (name, key)))
+    meta = {
+        "name": name,
+        "renderer": sc.get("env", {}).get("renderer", "gles2"),
+        "software": sc.get("env", {}).get("software", True),
+        "renderer_info": renderer_info(comp),
+        "wlroots": wlroots_version(),
+        "dwl": dwl_version(),
+        "size": sc.get("env", {}).get("output", "1280x720"),
+        "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    import json
+    with open(os.path.join(BASELINE, "%s.meta.json" % name), "w") as f:
+        json.dump(meta, f, indent=2)
+
+
+def parse_renderer_reply(reply):
+    """Turn the `renderer` ACK into one line for the baselines and the history.
+
+    `OK renderer node=/dev/dri/renderD129 driver=i915 pci=0000:00:02.0`
+    becomes `i915 0000:00:02.0 (/dev/dri/renderD129)`. Returns None for an ERR
+    reply: a renderer without a DRM device (llvmpipe) has nothing to report.
+    """
+    m = re.match(r"OK renderer node=(\S+) driver=(\S+) pci=(\S+)$", reply or "")
+    if not m:
+        return None
+    node, driver, pci = m.groups()
+    return "%s %s (%s)" % (driver, pci, node)
+
+
+def renderer_info(comp=None):
+    """What the compositor rendered with.
+
+    The control channel answers this (`renderer`), which is the only source
+    that tells two GPUs apart. It used to read it from the compositor's log —
+    but dwl only logs the device at INFO, so every entry was "unknown"; with
+    an Intel iGPU and an NVIDIA dGPU in the same machine, the history could
+    not distinguish them. The log is still the fallback for a renderer that
+    has no DRM device (llvmpipe).
+
+    `comp` is the Compositor whose `renderer_info` was filled in at start.
+    """
+    if comp is not None and getattr(comp, "renderer_info", "unknown") != "unknown":
+        return comp.renderer_info
+    try:
+        with open(DWL_LOG, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return "unknown"
+    for pattern in (r"GL renderer: (.+)", r"Vulkan device: '(.+)'"):
+        m = re.search(pattern, text)
+        if m:
+            return m.group(1).strip()
+    return "unknown"
+
+
+def wlroots_version():
+    import json
+    path = os.path.join(PROJ, "..", "wlroots", "build", "meson-info", "intro-projectinfo.json")
+    try:
+        with open(path) as f:
+            return json.load(f).get("version", "unknown")
+    except (OSError, ValueError):
+        return "unknown"
+
+
+def dwl_version():
+    try:
+        out = subprocess.run(["git", "-C", PROJ, "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True).stdout.strip()
+        return out or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def ensure_assets():
+    """Assets are generated, not committed: if missing, they are generated."""
+    if not os.path.exists(os.path.join(ASSETS, "checker_green_16.png")):
+        from gen_assets import generate_all
+        generate_all(ASSETS)
+        log("assets generated in %s" % ASSETS)
+
+
+def cmd_run(args):
+    ensure_assets()
+    only_renderers = None
+    if getattr(args, "renderers", None):
+        only_renderers = [r.strip() for r in args.renderers.split(",") if r.strip()]
+    scenarios = args.scenarios
+    if not scenarios:
+        scenarios = sorted(
+            os.path.join(SCENARIOS, f) for f in os.listdir(SCENARIOS)
+            if f.endswith((".yaml", ".yml")))
+    os.makedirs(FAILURES, exist_ok=True)
+
+    passed = failed = skipped = 0
+    failures = []
+    for sc_path in scenarios:
+        with open(sc_path) as f:
+            sc = yaml.safe_load(f)
+        name = sc.get("name") or os.path.basename(sc_path).rsplit(".", 1)[0]
+
+        met, reason = requires_met(sc)
+        if not met:
+            skipped += 1
+            log("- %-38s SKIP: %s" % (name, reason))
+            continue
+
+        # `env.renderers` is one file per renderer: each run keeps its own
+        # captures (so a failure can be inspected) and its own label, and the
+        # scenario passes only if every renderer does.
+        renderers = scenario_renderers(sc)
+        if only_renderers:
+            renderers = [r for r in renderers if r in only_renderers]
+            if not renderers:
+                skipped += 1
+                log("- %-38s SKIP: needs %s, --renderers is %s" % (name,
+                    ", ".join(scenario_renderers(sc)),
+                    ", ".join(only_renderers)))
+                continue
+        for renderer in renderers:
+            outdir = os.path.join(FAILURES, "dumps",
+                                  name if len(renderers) == 1
+                                  else "%s-%s" % (name, renderer))
+            os.makedirs(outdir, exist_ok=True)
+            label = name if len(renderers) == 1 else "%s [%s]" % (name, renderer)
+
+            try:
+                ok, _, msg, _dumps = run_scenario(
+                    sc_path, outdir, update=args.update_baseline,
+                    mode=args.mode, validate=args.validate,
+                    renderer=renderer, label=label)
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, str(e)
+                log("✗ %-38s ERROR: %s" % (label, e))
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+                failures.append(label)
+    log("────────────────────────────────────────────")
+    log("%d passed, %d failed, %d skipped   → tests/failures/" % (passed, failed, skipped))
+    return 1 if failed else 0
+
+
+def cmd_parity(args):
+    """Run the same scenarios on both renderers and compare the captures.
+
+    The scenarios opt in with a `parity:` block (the excluded regions are
+    knowledge about the picture, so they live with the scenario), and each run
+    also has to pass its own assertions: the comparison is about the two
+    renderers agreeing on what they did not have to disagree on.
+    """
+    ensure_assets()
+    scenarios = args.scenarios
+    if not scenarios:
+        scenarios = sorted(
+            os.path.join(SCENARIOS, f) for f in os.listdir(SCENARIOS)
+            if f.endswith((".yaml", ".yml"))
+            and yaml.safe_load(open(os.path.join(SCENARIOS, f))).get("parity"))
+    if not scenarios:
+        log("no scenario declares a `parity:` block")
+        return 1
+    os.makedirs(FAILURES, exist_ok=True)
+
+    passed = failed = 0
+    for sc_path in scenarios:
+        with open(sc_path) as f:
+            sc = yaml.safe_load(f)
+        name = sc.get("name") or os.path.basename(sc_path).rsplit(".", 1)[0]
+        if not sc.get("parity"):
+            log("- %-38s SKIP: no `parity:` block" % name)
+            continue
+
+        spec = parity_spec(sc)
+        dumps = {}
+        for renderer in ("gles2", "vulkan"):
+            outdir = os.path.join(FAILURES, "parity", name, renderer)
+            os.makedirs(outdir, exist_ok=True)
+            ok, _, msg, d = run_scenario(sc_path, outdir, mode=args.mode,
+                                         renderer=renderer, asserts=False)
+            if not ok or not d:
+                ok, msg, dumps = False, "the %s run failed: %s" % (renderer, msg), {}
+                break
+            dumps[renderer] = d
+
+        if dumps:
+            bad = []
+            keys = sorted(set(dumps["gles2"]) & set(dumps["vulkan"]))
+            if spec["captures"]:
+                keys = [k for k in keys if k in spec["captures"]]
+            if not keys:
+                bad.append("no capture to compare (see `parity: captures`)")
+            for key in keys:
+                a = load_image(dumps["gles2"][key])
+                b = load_image(dumps["vulkan"][key])
+                m = metrics_masked(a, b, spec["exclude"])
+                if m is None:
+                    bad.append("%s: no comparable pixels" % key)
+                    continue
+                if over_threshold(m, spec):
+                    save_diff(a, b, os.path.join(
+                        FAILURES, "parity_%s_%s.png" % (name, key)))
+                    bad.append("%s: %s" % (key, describe(m, spec)))
+                else:
+                    log("  %-12s %s" % (key, describe(m, spec)))
+            ok = not bad
+            msg = "; ".join(bad[:3]) if bad else ""
+
+        if ok:
+            passed += 1
+            log("✓ %-38s GLES2 == Vulkan" % name)
+        else:
+            failed += 1
+            log("✗ %-38s FAIL: %s" % (name, msg))
+
+    log("────────────────────────────────────────────")
+    log("%d passed, %d failed   → tests/failures/" % (passed, failed))
+    return 1 if failed else 0
+
+
+def cmd_noise_floor(args):
+    """Measure noise: run the same scenario N times, without changes."""
+    path = args.scenario
+    if not os.path.isabs(path):
+        cand = os.path.join(SCENARIOS, path)
+        path = cand if os.path.exists(cand) else path
+    with open(path) as f:
+        sc = yaml.safe_load(f)
+    name = sc.get("name") or "scenario"
+
+    ensure_assets()
+    outdir = os.path.join(FAILURES, "noise")
+    os.makedirs(outdir, exist_ok=True)
+
+    # noise = the difference between the same captures from different runs
+    # (not between different captures of a single run — that is signal)
+    prev = None
+    results = []
+    for i in range(args.runs):
+        comp = scenario_compositor(sc, args.mode)
+        comp.start()
+        try:
+            runner = Runner(comp, sc, outdir)
+            dumps = runner.run()
+        finally:
+            comp.stop()
+        imgs = {k: load_image(v) for k, v in dumps.items()}
+        if prev is not None:
+            for key in sorted(set(imgs) & set(prev)):
+                m = metrics(imgs[key], prev[key])
+                if m is not None:
+                    results.append((key, m))
+        prev = imgs
+
+    if not results:
+        log("not enough captures to measure noise")
+        return 1
+    worst_mae = max(r["mae"] for _, r in results)
+    worst_max = max(r["max_delta"] for _, r in results)
+    worst_px = max(r["diff_px"] for _, r in results)
+    for key in sorted({k for k, _ in results}):
+        rs = [r for k, r in results if k == key]
+        log("  %-12s MAE max %.4f, max_delta %d, differing pixels %d"
+            % (key, max(r["mae"] for r in rs), max(r["max_delta"] for r in rs),
+               max(r["diff_px"] for r in rs)))
+    log("noise over %d runs: MAE max %.4f, max_delta %d, differing pixels %d"
+        % (args.runs, worst_mae, worst_max, worst_px))
+    if worst_px == 0:
+        log("→ noise 0: an exact hash can be used")
+    else:
+        log("→ absolute minimum threshold: mae >= %.3f, max_delta >= %d" % (worst_mae, worst_max))
+    return 0
+
+
+def cmd_list(args):
+    for f in sorted(os.listdir(SCENARIOS)):
+        if f.endswith((".yaml", ".yml")):
+            with open(os.path.join(SCENARIOS, f)) as fh:
+                sc = yaml.safe_load(fh)
+            print("%-40s %s" % (sc.get("name", f), (sc.get("description") or "").strip()[:60]))
+    return 0
+
+
+def cmd_update_baseline(args):
+    return cmd_run(argparse.Namespace(
+        scenarios=args.scenarios, update_baseline=True, mode=args.mode,
+        validate=False))
+
+
+def cmd_record(args):
+    """Generate a scenario from actions received on stdin (one per line).
+
+    Each line is an action in the same form as in YAML, but as text:
+        settle [frames]          dump <name>
+        set_wallpaper <asset>    kill_wallpaper
+        spawn_client <cmdline>   kill_client <id>
+        signal <id> <SIG>        focus <id> / unfocus <id>
+        float <id> [0|1]         move <id> <x> <y>
+        resize <id> <w> <h>      fullscreen <id> / restore <id>
+        damage_full
+    An empty line or `end` finishes recording. The scenario is written to
+    `tests/scenarios/<name>.yaml` with the executed steps and an empty `asserts`;
+    assertions are added afterwards, after you look at the captures
+    (`tests/failures/record/<name>/`).
+    """
+    ensure_assets()
+    m = re.match(r"^(\d+)x(\d+)$", args.output)
+    if not m:
+        raise RuntimeError("output invalid: %s (ex. 1280x720)" % args.output)
+    width, height = int(m.group(1)), int(m.group(2))
+
+    steps = []
+    for line in sys.stdin:
+        line = line.strip()
+        if not line or line == "end":
+            break
+        key, _, val = line.partition(" ")
+        key, val = key.strip(), val.strip()
+        if key == "settle":
+            step = {key: int(val) if val else None}
+        elif key in ("dump", "set_wallpaper", "spawn_client", "signal",
+                     "float", "move", "resize"):
+            if not val:
+                raise RuntimeError("%s requires an argument" % key)
+            step = {key: val}
+        elif key in ("kill_client", "focus", "unfocus", "fullscreen", "restore"):
+            if not val:
+                raise RuntimeError("%s requires an argument" % key)
+            step = {key: int(val)}
+        elif key in ("kill_wallpaper", "damage_full"):
+            step = {key: None}
+        else:
+            raise RuntimeError("unknown action: %r" % line)
+        steps.append(step)
+
+    name = args.name
+    sc = {
+        "name": name,
+        "kind": args.kind,
+        "env": {"renderer": args.renderer, "output": args.output,
+                "software": args.software},
+        "steps": steps,
+        "asserts": [],
+    }
+
+    outdir = os.path.join(FAILURES, "record", name)
+    os.makedirs(outdir, exist_ok=True)
+    comp = Compositor(renderer=args.renderer, software=args.software,
+                      width=width, height=height, mode=args.mode)
+    comp.start()
+    try:
+        Runner(comp, sc, outdir).run()
+    finally:
+        comp.stop()
+
+    path = args.out or os.path.join(SCENARIOS, name + ".yaml")
+    with open(path, "w") as f:
+        yaml.safe_dump(sc, f, sort_keys=False, default_flow_style=False)
+    log("scenario written to %s (%d steps)" % (path, len(steps)))
+    return 0
+
+
+def cmd_gen_assets(args):
+    from gen_assets import generate_all
+    generate_all(ASSETS)
+    log("assets generated in %s" % ASSETS)
+    return 0
+
+
+def cmd_bench(args):
+    """Run a perf scenario several times and compare its workloads.
+
+    The scenario contains one or more `perf` steps (each with a name). Every run
+    starts a fresh compositor, so the blocks are measured under identical
+    conditions; the medians of the runs are compared here. The history is
+    appended to tests/perf/history/ so a regression shows up as a trend, not as
+    a single suspicious number.
+    """
+    import json
+    path = args.scenario
+    if not os.path.isabs(path):
+        cand = os.path.join(SCENARIOS, path)
+        path = cand if os.path.exists(cand) else path
+    with open(path) as f:
+        sc = yaml.safe_load(f)
+    name = sc.get("name") or os.path.basename(path).rsplit(".", 1)[0]
+    ensure_assets()
+
+    runs = []
+    first = None
+    for i in range(args.repeat):
+        outdir = os.path.join(FAILURES, "bench", name, "run%d" % i)
+        os.makedirs(outdir, exist_ok=True)
+        comp = scenario_compositor(sc, args.mode)
+        comp.start()
+        if first is None:
+            # the device is reported by the compositor itself; every run uses
+            # the same one, so the first is enough
+            first = comp
+        try:
+            runner = Runner(comp, sc, outdir)
+            runner.run()
+        finally:
+            comp.stop()
+        if not runner.perf:
+            log("no `perf` step in %s" % path)
+            return 2
+        runs.append(runner.perf)
+        log("run %d/%d done" % (i + 1, args.repeat))
+
+    names = list(runs[0].keys())
+    summary = {}
+    for n in names:
+        medians = sorted(r[n]["median"] for r in runs)
+        p95s = sorted(r[n]["p95"] for r in runs)
+        summary[n] = {
+            "median": medians[len(medians) // 2],
+            "p95": p95s[len(p95s) // 2],
+            "n": sum(r[n]["n"] for r in runs),
+            "runs": [r[n]["median"] for r in runs],
+        }
+
+    log("")
+    log("%-24s %10s %10s %8s" % ("workload", "median ms", "p95 ms", "samples"))
+    for n in names:
+        s = summary[n]
+        log("%-24s %10.2f %10.2f %8d" % (n, s["median"], s["p95"], s["n"]))
+
+    # A/B: the first two blocks, the second as a ratio of the first
+    if len(names) >= 2:
+        a, b = names[0], names[1]
+        ratio = summary[b]["median"] / summary[a]["median"] if summary[a]["median"] else 0.0
+        log("")
+        log("%s / %s: %.2fx  (median %.2f ms -> %.2f ms)"
+            % (b, a, ratio, summary[a]["median"], summary[b]["median"]))
+
+    os.makedirs(PERF_HISTORY, exist_ok=True)
+    hist = os.path.join(PERF_HISTORY, "%s-%s.json" % (
+        name, time.strftime("%Y%m%dT%H%M%S")))
+    with open(hist, "w") as f:
+        json.dump({
+            "name": name, "mode": args.mode, "repeat": args.repeat,
+            "renderer_info": renderer_info(first), "wlroots": wlroots_version(),
+            "dwl": dwl_version(),
+            "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "workloads": summary,
+        }, f, indent=2)
+    log("history: %s" % hist)
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="test harness for compositing effects")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("run", help="run the scenarios")
+    p.add_argument("scenarios", nargs="*")
+    p.add_argument("--mode", default="headless", choices=["headless", "nested"],
+                   help="headless (deterministic, 1280x720) or nested on the current session")
+    p.add_argument("--update-baseline", action="store_true",
+                   help="write the baselines (manual, explicit action)")
+    p.add_argument("--validate", action="store_true",
+                   help="run the Vulkan scenarios under the validation layer with "
+                        "synchronization validation and fail on any error it reports, "
+                        "hazards and destroyed-while-in-use objects alike (needs "
+                        "VkLayer_khronos_validation)")
+    p.add_argument("--renderers", default=None, metavar="LIST",
+                   help="run only these renderers, comma separated (gles2,vulkan). "
+                        "A scenario with none of them left is skipped, not failed: "
+                        "this is how a machine without a device runs the half of "
+                        "the suite that does not need one")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("parity", help="run a scenario on both renderers and compare "
+                                      "the captures (outside the regions it sets aside)")
+    p.add_argument("scenarios", nargs="*")
+    p.add_argument("--mode", default="headless", choices=["headless", "nested"])
+    p.set_defaults(func=cmd_parity)
+
+    p = sub.add_parser("noise-floor", help="measure noise (the absolute minimum threshold)")
+    p.add_argument("--scenario", required=True)
+    p.add_argument("--runs", type=int, default=20)
+    p.add_argument("--mode", default="headless", choices=["headless", "nested"])
+    p.set_defaults(func=cmd_noise_floor)
+
+    p = sub.add_parser("list", help="list the scenarios")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("update-baseline", help="update the baselines")
+    p.add_argument("scenarios", nargs="*")
+    p.add_argument("--mode", default="headless", choices=["headless", "nested"])
+    p.set_defaults(func=cmd_update_baseline)
+
+    p = sub.add_parser("gen-assets", help="generate the test patterns")
+    p.set_defaults(func=cmd_gen_assets)
+
+    p = sub.add_parser("bench", help="run a perf scenario several times and compare it")
+    p.add_argument("scenario")
+    p.add_argument("--repeat", type=int, default=3)
+    p.add_argument("--mode", default="nested", choices=["headless", "nested"],
+                   help="nested (real GPU, on the current session) or headless")
+    p.set_defaults(func=cmd_bench)
+
+    p = sub.add_parser("record", help="generate a scenario from stdin actions")
+    p.add_argument("--name", required=True, help="the scenario name")
+    p.add_argument("--kind", default="geometry", help="the kind from YAML")
+    p.add_argument("--mode", default="headless", choices=["headless", "nested"])
+    p.add_argument("--renderer", default="gles2")
+    p.add_argument("--output", default="1280x720")
+    p.add_argument("--software", type=lambda v: v.lower() not in ("0", "false", "no"),
+                   default=True)
+    p.add_argument("--out", default=None, help="the YAML path (default in scenarios/)")
+    p.set_defaults(func=cmd_record)
+
+    args = ap.parse_args()
+    if args.cmd not in ("list", "gen-assets"):
+        # Before the build: a name missing from the reference config fails the
+        # compiler in dwl.c, which says nothing about the config to mirror it
+        # in; a name left behind there after being dropped from config.def.h
+        # does not fail anything at all.
+        drift = check_config_drift()
+        if drift:
+            log("✗ the reference config drifted from config.def.h")
+            for line in drift:
+                log("  " + line)
+            sys.exit(1)
+        autostart = check_no_autostart()
+        if autostart:
+            log("✗ the reference config autostarts something")
+            for line in autostart:
+                log("  " + line)
+            sys.exit(1)
+        try:
+            build()
+        except RuntimeError as e:
+            log("✗ %s" % e)
+            sys.exit(1)
+    sys.exit(args.func(args))
+
+
+if __name__ == "__main__":
+    main()

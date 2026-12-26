@@ -1,0 +1,64 @@
+name: shadow_falloff
+description: >
+  Near a floating window the background is darkened by the shadow, far from it
+  it is pure green. The shadow of the focused window is blue (shadow_color_focus), so
+  near the edge blue also appears; far away, the blue channel must be 0.
+  It catches the missing shadow (shadow=0 or forgotten on floating), wrongly clipped shadow
+  and changed offset/scale. Both renderers run it, and they agree pixel for
+  pixel: Vulkan composites the shadow mask in the display space now (wlroots
+  "render/vulkan: composite in the display space, like GLES2"), so the probe at
+  20 px out is (0,217,38) on both — it used to be blue 107 on Vulkan, and the two
+  renderers needed a file each with its own bands.
+  The bands are ±6 on the channels that move, which is one set for both
+  renderers: a set wide enough for two different answers would hide a shadow with
+  the wrong sigma (at half the sigma this probe is (0,254,1)).
+kind: shadow
+requires:
+  shadow: 1
+thresholds:
+  default: { mae: 0.8, max_delta: 6, frac_over_8: 0.01 }
+env:
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 400 300"
+  - settle
+  - dump: shadow
+asserts:
+  # The shadow is a smooth gradient: at the window's vertical centre, moving
+  # away from the edge (x=99 -> 80) the background becomes less blue and less
+  # darkened. Four points instead of one, so a shadow with the wrong sigma or
+  # offset passes no more. Measured with sigma 40; the same on both renderers.
+  - pixel_range:            # 20 px out: a little shadow
+      img: shadow
+      at: [80, 250]
+      min: [0, 211, 32]
+      max: [3, 223, 44]
+  - pixel_range:            # 10 px out: about half the shadow
+      img: shadow
+      at: [90, 250]
+      min: [0, 170, 73]
+      max: [3, 182, 85]
+  - pixel_range:            # 6 px to the left of the window: the shadow over green
+      img: shadow
+      at: [94, 250]
+      min: [0, 150, 93]
+      max: [3, 162, 105]
+  - pixel_range:            # far from the window: pure green, no shadow
+      img: shadow
+      at: [1000, 650]
+      min: [0, 245, 0]
+      max: [20, 255, 20]
+  - pixel_range:            # no seam: the pixel stuck to the edge has a
+      img: shadow            # full shadow (130 blue), not almost none (184), as
+      at: [99, 250]          # it was when the shadow clipping faded at the edge
+      min: [0, 124, 119]
+      max: [3, 136, 131]
+  - pixel_range:            # the window interior stays white
+      img: shadow
+      at: [250, 250]
+      min: [200, 200, 200]

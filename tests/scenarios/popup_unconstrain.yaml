@@ -1,0 +1,47 @@
+name: popup_unconstrain
+description: >
+  Popup requested below a window located near the bottom edge: half would fall
+  off-screen, so wlroots must flip it upward (FLIP_Y). The popup pixels
+  are counted: if the unconstrain is not applied, out of 300x200 only
+  the 20 rows below the window are visible.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color 0000ff --size 300x200 --popup --popup-outside --toggle ff0000"
+  - settle
+  - float: "0 1"
+  - move: "0 300 500"
+  - resize: "0 300 200"
+  - settle
+  - dump: flipped
+asserts:
+  - count_range:            # the whole popup is on screen (300x200 = 60000 px)
+      img: flipped
+      rect: [0, 0, 1280, 720]
+      min: [150, 0, 0]
+      max: [255, 90, 90]
+      min_count: 55000
+  - pixel_range:            # flipped: the popup is above the window
+      img: flipped
+      at: [400, 400]
+      min: [150, 0, 0]
+      max: [255, 90, 90]
+  - pixel_range:            # the parent (blue) is still in place
+      img: flipped
+      at: [400, 600]
+      min: [0, 0, 180]
+      max: [90, 90, 255]
+  - pixel_range:            # below the window, up to the screen edge: no popup
+      # there. Not pure wallpaper: 10 px out of a sigma-40 ring is the window's
+      # own shadow, which used to be squeezed away by the clip at the screen
+      # edge. What matters is the red: a popup that was not flipped up would
+      # paint this pixel (255,0,0)-ish
+      img: flipped
+      at: [400, 710]
+      min: [0, 150, 0]
+      max: [80, 255, 100]

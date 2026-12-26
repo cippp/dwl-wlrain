@@ -1,0 +1,53 @@
+name: wallpaper_cache_invalidation
+description: >
+  The background cache (optimized blur) must be invalidated when the background
+  disappears. Historical regression: the blur kept the colors of the old
+  wallpaper (green) after the background was turned off.
+  The windows in the capture are translucent (foot -o alpha=0.5): otherwise the blur
+  is not visible at all and the test would pass without checking anything.
+  The checked region is inside the window, not the whole screen: the wallpaper
+  disappears anyway, so a whole-screen comparison would pass even with the cache
+  broken.
+kind: cache
+thresholds:
+  default: { mae: 0, max_delta: 0, frac_over_8: 0 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 10101080"
+  - settle
+  - dump: a1
+  # the wallpaper disappears, without being replaced: the blur must show
+  # the new background (rootcolor), not the previous green
+  - kill_wallpaper
+  - settle
+  - dump: a2
+  # and vice versa: restoring the same wallpaper must bring back exactly
+  # the initial image (not a mixture of caches)
+  - set_wallpaper: checker_green_16.png
+  - settle
+  - dump: a3
+asserts:
+  - region_differs:
+      a: a1
+      b: a2
+      rect: [200, 200, 880, 320]
+      min: 10.0
+  - region_equals:
+      a: a1
+      b: a3
+      rect: [200, 200, 880, 320]
+      max: 0
+  # What the window shows while the cache is live: the blurred wallpaper. The
+  # spread is what separates a blur from the raw checkerboard (std ~63) and
+  # from an empty cache (the rootcolor, mean ~25); the mean bands hold for
+  # both renderers.
+  - region_stats:
+      img: a1
+      rect: [200, 200, 880, 320]
+      mean_min: [60, 110, 60]
+      mean_max: [110, 195, 110]
+      std_max: [4, 4, 4]
+      range_max: [12, 10, 12]

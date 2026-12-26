@@ -1,0 +1,56 @@
+name: alpha_bleed
+description: >
+  A translucent window — green at alpha 64/255 — floating over a uniform bright
+  wallpaper. The blend is 0.25 * green + 0.75 * wallpaper: the same value in the
+  middle of the window and a few pixels inside its edge, and the wallpaper outside
+  stays the wallpaper.    A halo (the colour premultiplied twice, an alpha dropped
+   when the blur's saved pixels come back, the border blend reaching inwards) is a
+   local deviation, so the centre and the bands next to the edges are asserted
+   against the same range, and a band beside the edge is compared with a band in
+   the middle. Both renderers run it: they composite in the same space now
+   (wlroots "render/vulkan: composite in the display space, like GLES2"), and the
+   two numbers are within 2 levels of each other — the range is one value's, not
+   a band wide enough for two different answers.
+  The wallpaper is uniform on purpose: over a checkerboard an edge sample and a
+  centre sample look at different cells, and no equality would mean anything.
+kind: alpha
+thresholds:
+  default: { mae: 1.0, max_delta: 8, frac_over_8: 0.02 }
+env:
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_blue.png
+  - spawn_client: "test_window --color 00ff0040 --size 600x400"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 600 400"
+  - settle
+  - dump: blend
+asserts:
+  - pixel_range:            # centre of the window: 25% green over (0,128,255)
+      img: blend
+      at: [400, 300]
+      min: [0, 150, 170]
+      max: [25, 172, 195]
+  - pixel_range:            # 6 px inside the top edge: the same blend
+      img: blend
+      at: [400, 106]
+      min: [0, 150, 170]
+      max: [25, 172, 195]
+  - pixel_range:            # 6 px inside the left edge
+      img: blend
+      at: [106, 300]
+      min: [0, 150, 170]
+      max: [25, 172, 195]
+  - pixel_range:            # outside the window: the wallpaper, no halo around it
+      img: blend
+      at: [900, 600]
+      min: [0, 120, 245]
+      max: [10, 136, 255]
+  - regions_equal:          # a band next to the left edge equals a band in the
+      a: blend             # middle: any edge-only darkening breaks the equality
+      b: blend
+      rect1: [110, 150, 20, 100]
+      rect2: [400, 150, 20, 100]
+      max: 3.0               # the blur's own noise is +-2 levels; a halo is tens

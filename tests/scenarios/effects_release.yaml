@@ -1,0 +1,43 @@
+name: effects_release
+description: >-
+  An output that stops drawing blur nodes gives the effect images back. The
+  compositor cannot be told "effects off" at runtime, so the effects stop the way
+  they do for a real compositor: the blurred windows close and nothing in the
+  scene asks for a blur any more. `fx_bytes` (frame_stats) is the renderer's own
+  count of the images it holds for the output; after a run of frames with no
+  effect it must be back to zero, and the next scene that blurs must get new
+  ones (the buffers are allocated lazily, in both renderers).
+  It catches the images being kept for the rest of the session, and the release
+  leaving the renderer in a state that cannot allocate them again.
+kind: effects
+requires:
+  blur: 1
+env:
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color 20202090 --size 600x400"
+  - settle: 2
+  # A blur was drawn: the output holds its effect images
+  - wait_stat: { fx_bytes: 1, cmp: ge }
+  # Nothing in the scene blurs any more. 70 frames is more than the 60 the
+  # renderers wait before releasing.
+  - kill_client: 0
+  - settle: 70
+  - check_stat: { fx_bytes: 0 }
+  # Nothing on screen: the wallpaper, unblurred and undamaged by the release
+  - dump: effects_release
+  # The images come back when something blurs again
+  - spawn_client: "test_window --color 20202090 --size 300x200"
+  - settle: 2
+  - wait_stat: { fx_bytes: 1, cmp: ge }
+  - settle
+asserts:
+  # The wallpaper is visible again where the window was: the release did not
+  # leave a stale backdrop on screen
+  - pixel_range:
+      img: effects_release
+      at: [1000, 600]
+      min: [0, 245, 0]
+      max: [20, 255, 20]

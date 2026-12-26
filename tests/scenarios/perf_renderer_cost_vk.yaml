@@ -1,0 +1,23 @@
+name: perf_renderer_cost_vk
+description: >-
+  `perf_renderer_cost` on the Vulkan renderer: the same scene and the same
+  workloads, so the two files differ in nothing but `renderer`, and the numbers
+  can be compared directly (run both with `bench`, which starts a fresh
+  compositor per run).
+kind: perf
+env:
+  renderer: vulkan
+  output: "1920x1080"
+  software: false
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 10101080 --size 900x600"
+  - spawn_client: "test_window --color 20202090 --size 500x300"
+  - float: "1 1"
+  - move: "1 1100 600"
+  - resize: "1 500 300"
+  - spawn_client: "test_window --color ffffff80 --size 700x200 --layer-shell --anchor bottom --margin 24 --layer overlay"
+  - settle
+  - perf: { name: content, warmup: 40, frames: 120, rect: [300, 200, 400, 300] }
+  - perf: { name: ring, warmup: 40, frames: 120, rect: [820, 300, 80, 160] }
+  - perf: { name: full, warmup: 40, frames: 120, rect: [0, 0, 1920, 1080] }

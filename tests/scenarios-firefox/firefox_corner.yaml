@@ -1,0 +1,39 @@
+name: firefox_corner_radius
+description: >
+  Firefox Nightly (xdg-shell client with subsurfaces) on a rounded corner: the corner
+  must be cut (the background is visible), not covered by the square
+  content of the window. It catches the case where the client buffer does not receive
+  the radius (the buffer does not touch the client area corner) and covers the rounded
+  border.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+  # Firefox needs EGL: with LIBGL_ALWAYS_SOFTWARE=1, EGL fails
+  # (EGL_BAD_ALLOC), the window stays empty and the client is not mapped at all —
+  # the scenario passed in vain, because it only checked the background
+  software: false
+steps:
+  - set_wallpaper: solid_green.png
+  # the second client: smart_border leaves the single tiled client without border and
+  # without radius, so it would not be a discriminator
+  - spawn_client: "test_window --color ff0000 --size 200x200"
+  - spawn_client: "tools/firefox-nightly.sh"
+  - settle_frames: 60
+  - float: "1 1"
+  - move: "1 300 200"
+  - settle
+  - dump: ff
+asserts:
+  - pixel_range:            # the corner: background/shadow, NOT the square border
+      img: ff
+      at: [300, 200]
+      max: [255, 255, 60]
+  - pixel:                  # slightly inside: the window content, not
+      # the background (green 0,255,0 would give delta 255 over the threshold 200)
+      img: ff
+      at: [320, 220]
+      near: [0, 0, 0]
+      tol: 200

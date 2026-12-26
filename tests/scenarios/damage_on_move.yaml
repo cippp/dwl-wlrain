@@ -1,0 +1,40 @@
+name: damage_on_move
+description: >
+  Moving a floating window must not leave remnants at the old
+  position nor gaps at the new one. It is moved, moved back, and the final
+  image must be identical to the one from the beginning: any damage remnant
+  (or wrongly recycled blur) shows up as a difference.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 10101080"
+  - float: "0 1"
+  - move: "0 100 100"
+  - resize: "0 400 300"
+  - settle
+  - dump: at_100
+  - move: "0 700 380"
+  - settle
+  - dump: at_700
+  - move: "0 100 100"
+  - settle
+  - dump: back
+asserts:
+  - differs: [at_100, at_700]
+  - region_equals:
+      a: at_100
+      b: back
+      rect: [0, 0, 1280, 720]
+      # Exact: the same state must give the same pixels whichever way it was
+      # reached. It used to differ by 1 LSB over the window's interior, because
+      # the blur sampled the window's border (in its sampling ring) before the
+      # border was drawn — the background is culled there as covered by an
+      # opaque node, so the buffer still held the previous frame's content, and
+      # that content depended on where the window had been (see the fix in
+      # `wlr_scene.c`, scene_output_blur_read_region()).
+      max: 0

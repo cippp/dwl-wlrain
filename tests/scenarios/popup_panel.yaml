@@ -1,0 +1,35 @@
+name: popup_panel
+description: >
+  xdg popup anchored over the parent window (like dunst). The parent is blue
+  (--color), the popup is red (--toggle), the background is green.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color 0000ff --toggle ff0000 --size 300x200 --popup"
+  - settle
+  - float: "0 1"
+  - move: "0 300 200"
+  - resize: "0 300 200"
+  - settle
+  - dump: pop
+asserts:
+  - pixel_range:            # popup (red) – dwl renders it over the parent position
+      img: pop
+      at: [400, 300]
+      min: [150, 0, 0]
+      max: [255, 90, 90]
+  - pixel_range:            # green background, top-left corner (no popup)
+      img: pop
+      at: [100, 100]
+      min: [0, 200, 0]
+      max: [80, 255, 80]
+  - pixel_range:            # green background, bottom-right corner
+      img: pop
+      at: [1000, 600]
+      min: [0, 200, 0]
+      max: [80, 255, 80]

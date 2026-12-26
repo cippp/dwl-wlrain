@@ -1,0 +1,77 @@
+name: multi_output
+description: >
+  Two headless outputs side by side, 1280x720 and 640x480. A floating window is
+  wider than the seam, so each output draws its own part of it: the left one
+  shows the window over the wallpaper, the right one shows the rest over its own
+  background. The window then moves down, which has to repaint the vacated area
+  on the left, draw it at the new place on both, and leave each output's natural
+  damage complete — a capture without a full redraw must match the full render of
+  the same state, on both outputs. It catches a renderer or a damage path that
+  is not per output.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - add_output: "640x480"
+  # 400 px wide at x=1000: 120 px of it are past the seam at 1280
+  - spawn_client: "test_window --color ffffff --size 400x300"
+  - float: "0 1"
+  - move: "0 1000 100"
+  - resize: "0 400 300"
+  - settle
+  - dump: {name: left_window, output: 0}
+  - dump: {name: right_window, output: 1}
+  - move: "0 1000 400"
+  # the natural damage first, then the full render of the same state
+  - dump_partial: {name: left_partial, output: 0}
+  - dump_partial: {name: right_partial, output: 1}
+  - dump: {name: left_after, output: 0}
+  - dump: {name: right_after, output: 1}
+asserts:
+  - pixel_range:            # the left part of the window, over the wallpaper
+      img: left_window
+      at: [1100, 250]
+      min: [200, 200, 200]
+  - pixel_range:            # wallpaper left of it, untouched
+      img: left_window
+      at: [900, 250]
+      min: [0, 245, 0]
+      max: [20, 255, 20]
+  - pixel_range:            # the same window, on the other output (local x=60)
+      img: right_window
+      at: [60, 250]
+      min: [200, 200, 200]
+  - pixel_range:            # below the window, past the seam: the ring is drawn
+      # here too. The shadow used to be clipped to the window's monitor, so
+      # this pixel was the wallpaper's pure green (0,255,0)
+      img: right_window
+      at: [60, 410]
+      min: [0, 90, 20]
+      max: [60, 230, 140]
+  - pixel_range:            # the vacated area on the left is wallpaper again
+      img: left_after
+      at: [1100, 250]
+      min: [0, 245, 0]
+      max: [20, 255, 20]
+  - pixel_range:            # and the window is at the new place, on both sides
+      img: left_after
+      at: [1100, 450]
+      min: [200, 200, 200]
+  - pixel_range:
+      img: right_after
+      at: [60, 450]
+      min: [200, 200, 200]
+  - region_equals:          # the left output's natural damage was complete
+      a: left_after
+      b: left_partial
+      rect: [0, 0, 1280, 720]
+      max: 0.05
+  - region_equals:          # so was the right output's, which only saw a part
+      a: right_after
+      b: right_partial
+      rect: [0, 0, 640, 480]
+      max: 0.05

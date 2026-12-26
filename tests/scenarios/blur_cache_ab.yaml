@@ -1,0 +1,36 @@
+name: blur_cache_ab
+description: >
+  A/B of the optimized-blur cache for a floating translucent window. Each frame
+  of the workload damages a strip inside the window's sampling ring (the band the
+  blur reads around the window, 80 px for the default parameters). With the cache
+  off (set_blur_xray 0) the window re-blurs its own backdrop on every frame; with
+  the cache on (set_blur_xray 1) it samples the per-output cached backdrop, which
+  is refreshed for the changed area instead. The damage, the frames and the
+  window are identical, so the medians are comparable.
+  Measured with `bench` (not `run`): correctness thresholds mean nothing here.
+  `software: false` keeps llvmpipe out of the way: run it nested on a real GPU,
+  or headless to see the tooling work (there the numbers are software numbers).
+kind: perf
+env:
+  renderer: gles2
+  output: "1280x720"
+  software: false
+steps:
+  - set_wallpaper: checker_green_16.png
+  - spawn_client: "test_window --color 10101080 --size 400x300"
+  - float: "0 1"
+  - move: "0 300 200"
+  - resize: "0 400 300"
+  - settle
+  # The window is at 300,200 400x300; [220, 300, 80, 160] is in its ring only.
+  - set_blur_xray: 1
+  - perf: { name: cache_on, warmup: 60, frames: 300, rect: [220, 300, 80, 160] }
+  - set_blur_xray: 0
+  - perf: { name: cache_off, warmup: 60, frames: 300, rect: [220, 300, 80, 160] }
+  # Repeated in the other order: a drift in the session (clocks, thermal) shows
+  # as a disagreement between the two blocks of the same setting.
+  - set_blur_xray: 1
+  - perf: { name: cache_on_2, warmup: 60, frames: 300, rect: [220, 300, 80, 160] }
+  - set_blur_xray: 0
+  - perf: { name: cache_off_2, warmup: 60, frames: 300, rect: [220, 300, 80, 160] }
+asserts: []

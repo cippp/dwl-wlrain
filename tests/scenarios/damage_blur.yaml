@@ -1,0 +1,133 @@
+name: damage_blur
+description: >
+  A blur node re-reads the pixels around it, so the frame damage has to be
+  extended, otherwise a partial render leaves the blur of an older state on
+  screen. Every case does the same thing: perform an action, capture the frame
+  *without* redrawing everything (`dump_partial` commits with one pixel of
+  damage, so the buffer keeps what the action's own damage rendered) and
+  compare it with a full render of the same state. `dump` alone cannot do this:
+  it damages the whole screen first, so it only ever sees complete frames.
+  Cases: the popup above the blurred window closes (damage in the node
+  interior, where the blur must be re-sampled from the backdrop, not from
+  itself — it goes first, because while it is open it covers the window); an
+  opaque window moves behind the blurred one inside the sampling ring (the ring
+  damage must re-blur the edge of the blurred window); the blurred window moves;
+  it resizes; the window behind moves from one place inside the blurred node to
+  another; and it moves entirely outside the node but inside the ring.
+  What the cases do *not* all prove: the move and the resize damage the node's
+  whole box anyway, and a state with the whole box damaged re-blurs correctly
+  whatever the ring rule says — so those two guard the behaviour against
+  regressions, they do not demonstrate the ring-only damage. Only the popup
+  closing, the window behind leaving, and the two single-sided moves fail if
+  the damage of a blur node is not extended, which is why the count of cases is
+  not a count of proofs. The two single-sided moves also bound the one case
+  that used to differ: the damage of the window behind *leaving* crosses the
+  node's edge and came out 1..4 LSB away on Vulkan, because the blur chain ran
+  over the damaged band; with the chain on the node's whole box all six cases
+  are byte for byte the full render (`max: 0.0`).
+kind: blur
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderers: [gles2, vulkan]
+  output: "1280x720"
+steps:
+  - set_wallpaper: checker_green_16.png
+  # 0: the opaque window that moves behind the blurred one (below it: spawned
+  # first, and `move` does not raise)
+  - spawn_client: "test_window --color ff00ff --size 120x120"
+  # 1: the blurred window, with a popup covering it (--popup-toggle: SIGUSR1
+  # closes it, like a menu)
+  - spawn_client: "test_window --color 10101080 --toggle ff0000 --size 400x300 --popup --popup-toggle"
+  # the blur of a floating window comes from the scene below it, not from the
+  # cached bottom layer: only then does a window behind it reach the blur
+  - set_blur_xray: 0
+  - float: "0 1"
+  - move: "0 760 300"
+  - float: "1 1"
+  - move: "1 400 180"
+  - resize: "1 400 300"
+  - settle
+  # 1. the popup above it disappears: the area under it must come back as
+  #    blurred backdrop, re-sampled from what is below the node. The count comes
+  #    from the compositor, because the client's change arrives asynchronously.
+  - signal: "1 USR1"
+  - wait_stat: { popups: 0, cmp: le }
+  - dump_partial: popup_partial
+  - settle
+  - dump: popup_full
+  # 2. the window behind straddles the edge of the blurred window and leaves:
+  #    its damage is half inside the node (the backdrop it covers changes) and
+  #    half outside (the sampling ring), so the blur has to re-render the node
+  #    around the damage and hold the pixels it reads aside
+  - move: "0 900 300"
+  - dump_partial: ring_partial
+  - settle
+  - dump: ring_full
+  # 3. the blurred window moves: old and new position, plus the ring
+  - move: "1 660 300"
+  - dump_partial: move_partial
+  - settle
+  - dump: move_full
+  # 4. and it resizes
+  - resize: "1 500 380"
+  - dump_partial: resize_partial
+  - settle
+  - dump: resize_full
+  # 5. the window behind moves from one place inside the blurred node to
+  #    another. It is outside the node by now (900), so the move to 560 leaves
+  #    two disjoint rectangles and not one that crosses the node's edge: this is
+  #    the inside-only damage, and the blur reproduces a full render exactly
+  - move: "0 560 300"
+  - settle
+  - move: "0 600 300"
+  - dump_partial: inside_partial
+  - settle
+  - dump: inside_full
+  # 6. and the same window moves entirely outside the node, still inside the
+  #    sampling ring: the blur has to re-render for damage it does not contain
+  - move: "0 900 300"
+  - settle
+  - move: "0 905 300"
+  - dump_partial: outside_partial
+  - settle
+  - dump: outside_full
+asserts:
+  - region_equals:
+      a: popup_partial
+      b: popup_full
+      rect: [320, 100, 560, 460]
+      max: 0.0
+  # the band of the blurred window next to the window that left: with the
+  # extension disabled this is off by MAE ~7.8 (max 56) here, against 0 for the
+  # same comparison with the extension in place, now that the blur chain covers
+  # the node's whole box instead of the damaged band (a chain run over the
+  # smaller region was up to 4 LSB off, 0.74 MAE on Vulkan)
+  - region_equals:
+      a: ring_partial
+      b: ring_full
+      rect: [710, 250, 100, 240]
+      max: 0.0
+  - region_equals:
+      a: move_partial
+      b: move_full
+      rect: [320, 100, 820, 580]
+      max: 0.0
+  - region_equals:
+      a: resize_partial
+      b: resize_full
+      rect: [580, 220, 660, 460]
+      max: 0.0
+  # the two sides of the ring case, kept apart from it: with the damage on one
+  # side of the node's edge the re-blurred picture is byte for byte the full
+  # render's, which is what makes the straddling damage above the one to chase
+  - region_equals:
+      a: inside_partial
+      b: inside_full
+      rect: [460, 200, 320, 280]
+      max: 0.0
+  - region_equals:
+      a: outside_partial
+      b: outside_full
+      rect: [600, 200, 300, 280]
+      max: 0.0

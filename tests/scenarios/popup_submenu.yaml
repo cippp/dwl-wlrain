@@ -1,0 +1,37 @@
+name: popup_submenu
+description: >
+  Menu with a submenu: the second popup is a child of the first, stuck to its
+  right edge. It checks the branch in commitpopup for a popup whose parent is
+  also a popup (the scene tree is created in the parent popup's node, and
+  the geometry is computed relative to the root window).
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color 0000ff --size 300x200 --popup --toggle ff0000 --submenu 00ff00"
+  - settle
+  - float: "0 1"
+  - move: "0 300 200"
+  - resize: "0 300 200"
+  - settle
+  - dump: menu
+asserts:
+  - pixel_range:            # the popup (red), over the parent
+      img: menu
+      at: [400, 300]
+      min: [150, 0, 0]
+      max: [255, 90, 90]
+  - pixel_range:            # the submenu (green), to the right of the popup
+      img: menu
+      at: [690, 260]
+      min: [0, 150, 0]
+      max: [90, 255, 90]
+  - pixel_range:            # beyond the submenu: the wallpaper
+      img: menu
+      at: [850, 500]
+      min: [0, 200, 0]
+      max: [80, 255, 80]

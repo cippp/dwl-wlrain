@@ -1,0 +1,46 @@
+name: layer_shell_panel
+description: >
+  Layer-shell panel stuck to the top and left edges (like fuzzel), with exclusive
+  zone -1 (does not shift the tiling). The panel is drawn, the background is visible in the rest
+  of the screen, and the corners follow the rule from layer_corner_radii(): only
+  those that do not touch the screen edge are rounded. Here only the
+  bottom-right corner is free, so it is the only rounded one; the other three would cut a
+  notch of rootcolor out of the screen.
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "test_window --color 0000ff --size 400x300 --layer-shell"
+  - settle
+  - dump: layer
+asserts:
+  - pixel_range:            # the panel interior (blue)
+      img: layer
+      at: [200, 150]
+      min: [0, 0, 180]
+  - pixel_range:            # outside the panel: the background (green)
+      img: layer
+      at: [1000, 600]
+      min: [0, 200, 0]
+      max: [80, 255, 80]
+  - pixel_range:            # top-left corner: on the screen edge, square
+      img: layer
+      at: [1, 1]
+      min: [0, 0, 180]
+  - pixel_range:            # top-right corner: on the top edge, square
+      img: layer
+      at: [397, 2]
+      min: [0, 0, 180]
+  - pixel_range:            # bottom-left corner: on the left edge, square
+      img: layer
+      at: [2, 297]
+      min: [0, 0, 180]
+  - pixel_range:            # bottom-right corner: free, so rounded (the
+      img: layer            # background is visible, not the panel blue)
+      at: [398, 297]
+      min: [0, 150, 0]
+      max: [60, 255, 80]

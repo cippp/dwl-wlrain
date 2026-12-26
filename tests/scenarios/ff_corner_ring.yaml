@@ -1,0 +1,49 @@
+name: ff_corner_ring
+description: >
+  Firefox Nightly (xdg-shell client with subsurfaces) must look exactly
+  the same border ring (1 px, focus color) as a simple client
+  (content in the main buffer). The caught case: the hole cut from the rounded
+  ring had the outer radius, so the ring was shifted by 1 px on the diagonal
+  and disappeared from the middle of the arc — the corner looked cut, without the
+  border line on the arc.
+
+  The checked points are relative to the client origin (moved to 700,150):
+  the 1 px ring passes through (7,1), (5,3), (3,5) on the diagonal. With the hole
+  shifted, there would be content or background, not border.
+# The Nightly install is ~100 MB and lives outside the repository, so a machine
+# without it skips this scenario instead of waiting for a window that never maps
+# (FIREFOX_NIGHTLY_DIR moves it; see tools/firefox-nightly.sh)
+requires_path: "../tools/firefox-nightly/firefox"
+requires_path_env: FIREFOX_NIGHTLY_DIR
+kind: geometry
+thresholds:
+  default: { mae: 0.5, max_delta: 4, frac_over_8: 0.01 }
+env:
+  renderer: gles2
+  output: "1280x720"
+  # Firefox needs EGL: with LIBGL_ALWAYS_SOFTWARE=1, EGL fails
+  # (EGL_BAD_ALLOC) and the window stays empty
+  software: false
+steps:
+  - set_wallpaper: solid_green.png
+  - spawn_client: "tools/firefox-nightly.sh"
+  - settle
+  - float: "0 1"
+  - move: "0 700 150"
+  - resize: "0 400 300"
+  - settle
+  # explicit focus: the border color depends on focus (focused = teal
+  # 0,85,119; unfocused = gray 0,44,44)
+  - focus: "0"
+  - settle
+  - dump: ff
+asserts:
+  # the border ring around the corner: pixels of the focus color (teal
+  # 0,85,119) or mixtures of it with the background. The counter is robust to
+  # the exact client position (the 1 px ring is antialiased).
+  - count_range:
+      img: ff
+      rect: [700, 150, 16, 16]
+      min: [0, 30, 90]
+      max: [60, 160, 160]
+      min_count: 12
