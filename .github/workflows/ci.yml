@@ -1,0 +1,203 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  harness-headless:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # subprojects/wlroots is a symlink to the sibling checkout, which is what
+      # the local build uses; on a runner the fork comes from its own repository.
+      # The default GITHUB_TOKEN is scoped to this repository, so it cannot read
+      # the private wlroots fork: this job uses a deploy key, read-only on that
+      # repository and with no expiry to rotate, and says so when it is missing
+      # instead of failing later at the checkout with "Repository not found".
+      - name: Check for the key that can read the wlroots fork
+        env:
+          KEY: ${{ secrets.WLROOTS_DEPLOY_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
+              "private and the default GITHUB_TOKEN only reads this repository." \
+              "Add a read-only deploy key of wlrain as a repository" \
+              "secret, or make the fork public."
+            exit 1
+          fi
+
+      - name: Check out the wlroots fork
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/wlrain
+          ref: cippp
+          path: .wlroots-fork
+          ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config python3 \
+            libwayland-dev wayland-protocols libpixman-1-dev libdrm-dev \
+            libxkbcommon-dev libinput-dev libudev-dev libseat-dev \
+            libdisplay-info-dev libliftoff-dev libegl-dev libgles-dev \
+            libgbm-dev libvulkan-dev glslang-tools hwdata \
+            python3-numpy python3-pil python3-yaml \
+            mesa-vulkan-drivers \
+            libffi-dev libexpat1-dev libxml2-dev libpcre2-dev \
+            liblcms2-dev xwayland libxcb1-dev libxcb-composite0-dev \
+            libxcb-dri3-dev libxcb-present-dev libxcb-render0-dev \
+            libxcb-render-util0-dev libxcb-res0-dev libxcb-shape0-dev \
+            libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinput-dev \
+            libxcb-ewmh-dev libxcb-icccm4-dev
+
+      # The wlroots fork's minimums are above the distro packages (wayland 1.24,
+      # libdrm 2.4.134, xkbcommon 1.8, pixman 0.46) and the pinned libxkbcommon
+      # fallback wants Meson 1.4, which the runner has as 1.3.2 — a bare `pip
+      # install meson` is a no-op, pip calls the distro package satisfied.
+      - name: Newer Meson
+        run: |
+          sudo python3 -m pip install --break-system-packages --upgrade \
+            "meson>=1.4.0"
+          meson --version
+
+      - name: Point the build at the fork
+        run: |
+          rm -f subprojects/wlroots
+          ln -s "$PWD/.wlroots-fork" subprojects/wlroots
+
+      # The fork's meson.build sets wrap_mode=nodownload, so the five pinned
+      # libraries (the distro packages are below its minimums) have to be
+      # forced by name, as the fork's own CI does. A global forcefallback
+      # would also hide the system xwayland.pc and then fail on a missing
+      # xserver wrap. No scenario drives an X11 client, so wlroots is built
+      # without XWayland while dwl itself is compiled with XWAYLAND= empty.
+      # libdrm's hardware drivers are off for the same warning reasons as in
+      # the fork's CI.
+      - name: Build
+        run: |
+          make CONFIG=test XWAYLAND= XLIBS= \
+            MESON_SETUP_FLAGS="--wrap-mode=default \
+              --force-fallback-for=wayland,wayland-protocols,libdrm,libxkbcommon,pixman \
+              -Drenderers=gles2,vulkan -Dbackends=libinput -Dsession=enabled \
+              -Dtests=true -Dexamples=false \
+              -Dxwayland=disabled -Dxcb-errors=disabled \
+              -Dlibdrm:intel=disabled -Dlibdrm:radeon=disabled \
+              -Dlibdrm:amdgpu=disabled -Dlibdrm:nouveau=disabled \
+              -Dlibdrm:vmwgfx=disabled -Dlibdrm:tests=false"
+
+      # The scenarios spawn `tools/test_window`, and one of the pure tests resolves
+      # a relative client path against the checkout, so the file has to exist.
+      # `make CONFIG=test` builds only the compositor.
+      - name: Test clients
+        run: make test-tools
+
+      - name: Test assets
+        run: tools/test-harness gen-assets
+
+      # GLES2 with WLR_RENDERER_FORCE_SOFTWARE keeps drm_fd at -1, and the only
+      # allocator that can then feed a GL renderer is udmabuf: wlroots turns
+      # memfds into dmabufs through /dev/udmabuf. Load the module and check the
+      # node here, with a name, rather than letting the scenarios die later at
+      # "couldn't create allocator".
+      - name: Software dmabuf device
+        run: |
+          # The hosted runner needs linux-modules-extra for its running kernel.
+          sudo modprobe udmabuf
+          ls -l /dev/udmabuf
+
+      - name: Harness pure tests
+        run: python3 tests/test_harness_pure.py
+
+      # The scenarios that ask for software rendering and are not benchmarks:
+      # llvmpipe on the runner, no GPU required. The ones left out are named so
+      # the split stays a decision rather than an omission:
+      #   perf_renderer_cost, perf_renderer_cost_vk, blur_cache_ab - `kind: perf`
+      #     with `software: false`; the medians are a real GPU's;
+      #   ff_corner_ring - needs tools/firefox-nightly.sh;
+      #   vk_fx_resize, vk_blur_no_blend - Vulkan only (the renderer's fx path),
+      #     and they encode a real driver's picture.
+      # `effects_release` is here because it passes on llvmpipe (`fx_bytes`
+      # reaching zero is not a GPU property), and that is the kind of state bug
+      # a driver difference should not hide.
+      #
+      # --renderers gles2: the Vulkan renderer refuses to start without a DRM
+      # node that matches a Vulkan device ("Could not match drm and vulkan
+      # device" — lavapipe has none), so on a runner the Vulkan half of the
+      # suite fails at startup, not on an assertion. The scenarios that also
+      # run `vulkan` (the `renderers:` ones and the `vk_*` files) are skipped by
+      # the filter and keep running locally; dropping the flag is all a machine
+      # with a device needs.
+      - name: Scenarios (headless, software)
+        env:
+          # A hosted runner has no /dev/dri. With WLR_RENDERER=gles2 the renderer
+          # asks the backend for a DRM fd, finds none, and wlr_renderer_autocreate()
+          # returns NULL: dwl dies in setup() before the control socket exists.
+          # FORCE_SOFTWARE takes wlroots' drm_fd < 0 path, which asks EGL for a
+          # software device (llvmpipe) instead; dwl guards the dmabuf and syncobj
+          # interfaces on the fd, so it starts and renders. `software: true` on
+          # the scenario side still sets LIBGL_ALWAYS_SOFTWARE, which is what
+          # makes the EGL device llvmpipe on a machine that does have a node.
+          WLR_RENDERER_FORCE_SOFTWARE: "1"
+        run: |
+          timeout 2400 tools/test-harness run --mode headless \
+            --renderers gles2 \
+            tests/scenarios/alpha_bleed.yaml \
+            tests/scenarios/blur_resample.yaml \
+            tests/scenarios/border_ring_corner.yaml \
+            tests/scenarios/cache_full_refresh.yaml \
+            tests/scenarios/corner_opaque_region.yaml \
+            tests/scenarios/corner_radius.yaml \
+            tests/scenarios/corner_radius_opaque_region.yaml \
+            tests/scenarios/corner_radius_rotated.yaml \
+            tests/scenarios/damage_blur.yaml \
+            tests/scenarios/damage_on_move.yaml \
+            tests/scenarios/effects_release.yaml \
+            tests/scenarios/focus_border.yaml \
+            tests/scenarios/fullscreen.yaml \
+            tests/scenarios/layer_shell_blur.yaml \
+            tests/scenarios/layer_shell_notification.yaml \
+            tests/scenarios/layer_shell_panel.yaml \
+            tests/scenarios/multi_output.yaml \
+            tests/scenarios/popup_blur.yaml \
+            tests/scenarios/popup_panel.yaml \
+            tests/scenarios/popup_submenu.yaml \
+            tests/scenarios/popup_unconstrain.yaml \
+            tests/scenarios/shadow_falloff.yaml \
+            tests/scenarios/surface_change.yaml \
+            tests/scenarios/vk_blur_no_blend.yaml \
+            tests/scenarios/vk_fx_resize.yaml \
+            tests/scenarios/wallpaper_cache.yaml \
+            tests/scenarios/wallpaper_cache_invalidation_xray.yaml
+
+      # Every scenario run leaves its raw captures under tests/failures/dumps/
+      # as PPM (hundreds of MB in a full run) and the diffs it compared at the
+      # top level as PNG. Uploading the dumps would blow the 500 MB/month
+      # private-repository quota after one red run, so only the diff PNGs and
+      # the compositor log go up: that is what a failure is read from. The
+      # budget step fails before the upload if the PNGs alone grow past the
+      # per-run share of that quota.
+      - name: Artifact budget
+        if: always()
+        run: |
+          find tests/failures -maxdepth 1 -name '*.png' -printf '%s\n' \
+            | awk '{ s += $1 } END { printf "%.1f MiB of failure PNGs\n", s / 1048576 }'
+          bytes=$(find tests/failures -maxdepth 1 -name '*.png' -printf '%s\n' \
+            | awk '{ s += $1 } END { printf "%d", s }')
+          # 40 MiB per run leaves room for a dozen red runs inside 500 MiB.
+          test "${bytes:-0}" -le $((40 * 1024 * 1024))
+
+      - name: Failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failures-${{ github.run_id }}
+          path: |
+            tests/failures/*.png
+            tests/failures/*.log
+          if-no-files-found: ignore
+          retention-days: 7

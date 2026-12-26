@@ -1,3 +1,28 @@
+# dwl-wlrain
+
+> `dwl-wlrain` is a fork of [dwl](https://codeberg.org/dwl/dwl) that integrates the
+> optional effects from [wlrain](https://github.com/cippp/wlrain) (blur, shadow,
+> corner radius, animations) directly in `dwl.c` and `client.h`. It is the
+> reference integration of the effects in a real tiling compositor, and it is
+> **feature-frozen**: its patch set against upstream only shrinks, so no new
+> effects land here.
+>
+> Build with `make`. It builds wlrain from `subprojects/wlroots`, a symlink to
+> the sibling `../wlrain` checkout (or clone wlrain there). The test client is
+> built with `make tools/test_window`; the harness runs with
+> `./tools/test-harness run` (headless, software rendering).
+>
+> Licence: GPL-3.0-or-later like upstream dwl, with the upstream MIT/ISC parts in
+> `LICENSE.dwm`, `LICENSE.sway` and `LICENSE.tinywl`. Upstream dwl remains the
+> work of its authors.
+>
+> Vibe coding: the `dwl-wlrain` additions and documentation were written mostly
+> with [DeepSeek](https://www.deepseek.com) in [Freebuff](https://freebuff.com),
+> after many discussions with [Lumo](https://lumo.proton.me), and with ideas
+> from [scenefx](https://github.com/wlrfx/scenefx). The human maintainer set the
+> direction and tested the result; correctness rests on the test suites, pixel
+> checks and benchmarks, not on the authorship.
+
 # dwl - dwm for Wayland
 
 Join us on our [Discord server]  
@@ -10,7 +35,7 @@ primarily in terms of functionality, and secondarily in terms of
 philosophy. Like [dwm], dwl is:
 
 - Easy to understand, hack on, and extend with patches
-- One C source file configurable via `config.h`
+- One C source file configurable via `configs/$(CONFIG)/config.h` (`CONFIG=user` by default)
 - Tied to as few external dependencies as possible
 
 ## Getting Started:
@@ -57,8 +82,12 @@ To enable XWayland, you should uncomment its flags in `config.mk`.
 
 ## Configuration
 
-All configuration is done by editing `config.h` and recompiling, in the same
-manner as [dwm]. There is no way to separately restart the window manager in
+All configuration is done by editing `configs/user/config.h` and recompiling, in
+the same manner as [dwm]. (There is no `config.h` in this tree any more:
+`#include "config.h"` resolves to `configs/$(CONFIG)/config.h`, see the `CONFIG`
+variable in the Makefile. The pixel suite builds and measures
+`configs/test/config.h`, so a test run can neither depend on nor overwrite the
+config you use.) There is no way to separately restart the window manager in
 Wayland without restarting the entire display server, so any changes will take
 effect the next time dwl is executed.
 
@@ -76,10 +105,10 @@ otherwise you need to add yourself in the `seat` group and enable/start the
 seatd daemon.
 
 When dwl is run with no arguments, it will launch the server and begin handling
-any shortcuts configured in `config.h`. There is no status bar or other
+any shortcuts configured in `configs/user/config.h`. There is no status bar or other
 decoration initially; these are instead clients that can be run within the
 Wayland session. Do note that the default background color is grey. This can be
-modified in `config.h`.
+modified in `configs/user/config.h`.
 
 If you would like to run a script or command automatically at startup, you can
 specify the command using the `-s` option. This command will be executed as a
