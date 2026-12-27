@@ -69,36 +69,6 @@ tagfollow(const Arg *arg)
 		view(arg);
 }
 
-/* Corner radii of a layer surface's own box (fuzzel, notifications, bars):
- * the outer window radius — layer surfaces have no border — but only for the
- * corners that do NOT sit on the output's edge: rounding there would cut a
- * notch of rootcolor into the screen, and a surface covering the whole output
- * (the wallpaper) then keeps no radius at all. The very same rule is used for
- * the surface's buffer and for its blur node, so the two always agree. Zero
- * corner_radius returns empty radii, i.e. no effect at all. */
-static struct fx_corner_radii
-layer_corner_radii(const struct wlr_box *box, const struct wlr_box *output_box)
-{
-	int top, right, bottom, left;
-
-	if (corner_radius <= 0 || box == NULL || output_box == NULL
-			|| box->width <= 0 || box->height <= 0)
-		return corner_radii_none();
-
-	/* Also true when the box extends past the output: an overhanging corner
-	 * is at the edge as well */
-	top = box->y > output_box->y;
-	left = box->x > output_box->x;
-	right = box->x + box->width < output_box->x + output_box->width;
-	bottom = box->y + box->height < output_box->y + output_box->height;
-
-	return corner_radii_new(
-			top && left ? corner_radius : 0,
-			top && right ? corner_radius : 0,
-			bottom && right ? corner_radius : 0,
-			bottom && left ? corner_radius : 0);
-}
-
 /*
  * Applied on every frame to the buffers of a client: the inner corner radius to
  * all of them, the opacity and the blur transparency mask to the client's own
@@ -159,7 +129,7 @@ output_configure_scene(struct wlr_scene_node *node, double scale)
 		/* Layer surfaces get the blur mask too, so the blur only appears where
 		 * they have content, and their own box is rounded: they have no
 		 * border, so the outer radius applies as it is (see
-		 * layer_corner_radii for the edge rule). Only the surface's own
+		 * fx_layer_corner_radii for the edge rule). Only the surface's own
 		 * buffer is rounded — a subsurface ends inside the box and a radius
 		 * there would cut a notch in the middle of the panel — and the blur
 		 * node behind it gets the same radii, so the blur does not stick out
@@ -170,15 +140,16 @@ output_configure_scene(struct wlr_scene_node *node, double scale)
 			LayerSurface *l = layer_surface->data;
 			if (l && scene_surface->surface == layer_surface->surface) {
 				struct fx_corner_radii corners = corner_radii_none();
-				if (wlr_scene_node_coords(node, &lx, &ly)) {
+				if (l->mon && corner_radius > 0
+						&& wlr_scene_node_coords(node, &lx, &ly)) {
 					lw = buffer->dst_width > 0 ? buffer->dst_width
 							: scene_surface->surface->current.width;
 					lh = buffer->dst_height > 0 ? buffer->dst_height
 							: scene_surface->surface->current.height;
-					corners = layer_corner_radii(&(struct wlr_box) {
+					corners = fx_layer_corner_radii((struct wlr_box) {
 							.x = lx, .y = ly,
 							.width = lw, .height = lh,
-					}, l->mon ? &l->mon->m : NULL);
+					}, l->mon->m, corner_radii_all(corner_radius));
 				}
 				wlr_scene_buffer_set_corner_radii(buffer, corners);
 				if (l->blur) {

@@ -447,8 +447,6 @@ static int64_t animation_now(void);
 static void open_animation_start(Client *c);
 static void open_animation_stop(Client *c);
 static int animation_update(void);
-static struct fx_corner_radii layer_corner_radii(const struct wlr_box *box,
-	const struct wlr_box *output_box);
 
 /* variables */
 static pid_t child_pid = -1;
@@ -817,7 +815,7 @@ arrangelayer(Monitor *m, struct wl_list *list, struct wlr_box *usable_area, int 
 			/* Same geometry as a client's shadow (update_client_decorations):
 			 * the box around the surface, plus a clipped region carving the
 			 * surface itself out. Both take the surface's per-corner radii from
-			 * layer_corner_radii(): the shadow rounds the corners the buffer
+			 * fx_layer_corner_radii(): the shadow rounds the corners the buffer
 			 * rounds and never fills one that its rounding leaves open. The node
 			 * is a child of l->scene, so everything is expressed relative to the
 			 * surface's box. */
@@ -825,7 +823,10 @@ arrangelayer(Monitor *m, struct wl_list *list, struct wlr_box *usable_area, int 
 				.x = l->scene->node.x, .y = l->scene->node.y,
 				.width = surf_w, .height = surf_h,
 			};
-			struct fx_corner_radii corners = layer_corner_radii(&surf, &m->m);
+			struct fx_corner_radii corners = corner_radius > 0
+				? fx_layer_corner_radii(surf, m->m,
+					corner_radii_all(corner_radius))
+				: corner_radii_none();
 			int sigma = (int)round(shadow_blur_sigma);
 			struct wlr_box box = {
 				.x = surf.x - sigma, .y = surf.y - sigma,

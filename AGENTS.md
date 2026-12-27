@@ -57,9 +57,9 @@ headers.
 - **Blur:** node `c->blur` lowered to the base of the client's tree, only if
   `blur > 0`; visible only through translucent windows.
 - **Layer surfaces:** `output_configure_scene()` rounds the layer buffer and
-  gives the same corners to the blur node; `layer_corner_radii()` leaves square the corner
-  that touches the output edge. Options `shadow_layers` /
-  `shadow_layers_color`.
+  gives the same corners to the blur node; wlrain's `fx_layer_corner_radii()`
+  leaves square the corner that touches the output edge. Options
+  `shadow_layers` / `shadow_layers_color`.
 - **Wallpaper:** `wallpaper_cmd` in `config.h` (default `swaybg`); dwl draws
   only `rootcolor`.
 
